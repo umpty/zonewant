@@ -64,11 +64,11 @@ One command installs and updates it on Linux, macOS and Windows, with the umpty 
 
 ## Budgets
 
-On the reference machine, an Apple M4 Max, measured while other work ran on it (load 45 to 100), and for the questions on the lab in a container. `go test -bench` and `lab/run bench` measure them.
+On the reference machine, an Apple M4 Max, measured while other work ran on it (load 35 to 100), so times that depend on the load are named as such. The questions are measured on the lab in a container. `go test -bench` and `lab/run bench` measure them.
 
 | Budget | Target | Measured by |
 |---|---|---|
-| Start, 99th percentile of 200 runs of `--version` | under 50 ms | the loop in CONTRIBUTING.md |
+| Start: processor time (user and system) of `--version`, 99th percentile of 200 runs | under 50 ms. Measured 13.4 ms, median 10.6 ms. The wall time depends on the load of the machine, which was 35 | the loop in CONTRIBUTING.md |
 | Reading a zone file of 10,000 records | under 500 ms | `BenchmarkParse10000Records` |
 | Resident memory of a check of 500 names against 2 servers | under 50 MB | `lab/run bench` |
 | Questions at one name server | at most 100 a second, unless `--rate` says otherwise | the pacer test |

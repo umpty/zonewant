@@ -39,6 +39,7 @@ const (
 	Resolver
 	Mismatch
 	NoEDNS
+	CutWithoutTCP
 )
 
 // Server is a name server for one or more zones.
@@ -80,6 +81,10 @@ func Start(tb testing.TB, origin, text string, behavior Behavior) *Server {
 
 	for range server.servers {
 		<-started
+	}
+
+	if behavior == CutWithoutTCP {
+		discard(server.servers[1].Shutdown())
 	}
 
 	tb.Cleanup(func() {
@@ -174,6 +179,14 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 		return
 	}
 
+	server.disguise(reply, writer.RemoteAddr())
+
+	discard(writer.WriteMsg(reply))
+}
+
+// disguise changes the reply as the behavior says: a cache, a resolver, a
+// reply to another question, or a reply that is cut over UDP.
+func (server *Server) disguise(reply *dns.Msg, from net.Addr) {
 	if server.behavior == Cache {
 		reply.Authoritative = false
 	}
@@ -186,11 +199,10 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 		reply.RecursionAvailable = true
 	}
 
-	if _, udp := writer.RemoteAddr().(*net.UDPAddr); udp && server.behavior == TruncateUDP && len(reply.Answer) > 0 {
+	_, udp := from.(*net.UDPAddr)
+	if udp && (server.behavior == TruncateUDP || server.behavior == CutWithoutTCP) && len(reply.Answer) > 0 {
 		reply.Answer, reply.Truncated = nil, true
 	}
-
-	discard(writer.WriteMsg(reply))
 }
 
 // respond fills the reply as the behavior says, and tells whether to send it.
@@ -216,7 +228,7 @@ func (server *Server) respond(request, reply *dns.Msg, name string, kind uint16)
 		reply.Rcode = dns.RcodeRefused
 	case Fail:
 		reply.Rcode = dns.RcodeServerFailure
-	case Normal, Cache, TruncateUDP, Resolver, Mismatch:
+	case Normal, Cache, TruncateUDP, CutWithoutTCP, Resolver, Mismatch:
 		server.answer(reply, name, kind)
 	}
 

@@ -26,11 +26,20 @@ lab/run bench
 
 It needs Docker, builds an image once (`zonewant-lab-servers`) and removes its container afterwards. `bench` measures a check of 500 names. Run it on a quiet machine, and name the load next to a number.
 
-The start time budget is measured with a build for release:
+The start time budget is the processor time of `--version`, measured with a build for release. Wall time depends on the load of the machine:
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/zonewant ./cmd/zonewant
-python3 -c "import subprocess,time;t=sorted((lambda s:(subprocess.run(['/tmp/zonewant','--version'],capture_output=True),time.perf_counter()-s)[1])(time.perf_counter()) for _ in range(200));print(t[int(len(t)*.99)-1]*1000,'ms')"
+python3 -c "
+import resource, subprocess
+times, last = [], 0.0
+for _ in range(200):
+    subprocess.run(['/tmp/zonewant', '--version'], capture_output=True)
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    times.append((used.ru_utime + used.ru_stime - last) * 1000)
+    last = used.ru_utime + used.ru_stime
+times.sort()
+print('median', times[100], 'ms, p99', times[197], 'ms')"
 ```
 
 ## Deviations

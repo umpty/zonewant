@@ -138,3 +138,14 @@ func TestAsksAgainWithoutEDNS(t *testing.T) {
 		t.Errorf("Ask: %v, %v", reply, err)
 	}
 }
+
+func TestACutReplyThatTCPCannotCompleteIsAnError(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, "example.test.", zoneText, dnstest.CutWithoutTCP)
+
+	reply, err := (&dnsio.Client{Timeout: time.Second}).Ask(t.Context(), server.Addr, "www.example.test.", dns.TypeA, false)
+	if err == nil || reply != nil {
+		t.Errorf("Ask = %v, %v, want an error and no partial reply", reply, err)
+	}
+}
