@@ -24,9 +24,124 @@ Run the same command again to update. With Homebrew: `brew install umpty/tap/zon
 
 ## Usage
 
+Give it a zone file. It needs no account at your provider and no key, and it changes nothing:
+
 ```sh
-zonewant
+zonewant check example.test.zone
 ```
+
+It finds the name servers of the zone from the root down, asks each address of each of them directly, and compares:
+
+```
+example.test: found 3 name servers: ns1.example.test, ns2.example.test, ns3.example.test
+@    MX   have 10 old.mail.example.net.   want 10 mail.example.test. on ns3.example.test (1 of 3 servers)
+@    TXT  extra "google-site-verification=..." #e979d42b (not in file) on ns3.example.test (1 of 3 servers)
+www  A    missing 192.0.2.11 on ns3.example.test (1 of 3 servers)
+note: the serial of the zone differs: ns1.example.test 2026122801, ns2.example.test 2026122801, ns3.example.test 2026122701
+25 of 27 records as they should be, 2 differ. 3 name servers answered.
+Not compared: the TTL of every record.
+Records that are not in the file can only be found by name.
+```
+
+The zone is the name in the file: its `$ORIGIN`, or else the file name without `.zone`. `--origin` says it, and `-` reads the file from standard input.
+
+### Exit codes
+
+| Code | Means |
+|---|---|
+| 0 | Every name server answered every question, and everything is as the file says |
+| 1 | Something differs, or a name server does not serve the zone |
+| 2 | Wrong usage |
+| 3 | Something could not be checked: a name server was silent, refused, failed or is a cache, or the network answers in the place of the name servers, or the file could not be read |
+
+Exit code 1 wins over 3: when something differs and a server was not reached, both are in the output. The words "as they should be" are only used for records that every name server of the zone was asked and answered.
+
+### When it gives no verdict
+
+```
+$ zonewant check example.test.zone --server 127.0.0.4 --server 127.0.0.5 --server 127.0.0.1 --timeout 500ms
+not checked: 127.0.0.1:53: cannot be reached: read: connection refused
+0 of 24 records as they should be, 24 not checked. 2 name servers answered.
+```
+
+A name server that does not answer, answers `SERVFAIL`, or answers as a cache makes the whole answer "not checked" (exit code 3), also with `--quiet`. A cache is a reply without the authority bit, or with recursion available: it may be old. When all of the servers asked are like that, or when a question to an address that has no name server (192.0.2.53, reserved for documentation) is answered, the network is answering in the place of the name servers, and the output is only:
+
+```
+No verdict: this network answers DNS questions in the place of name servers: a question to 192.0.2.53, which has no name server, was answered.
+```
+
+Run it from a network that lets port 53 through, or from a server. The question to 192.0.2.53 is skipped when every server asked is on the loopback address.
+
+### What is compared
+
+| | |
+|---|---|
+| Names | The names in the file, and nothing below them. A record under a name that is not in the file is not found, and the last line of the output says so |
+| Types | The types in the file, and A, AAAA, CNAME, MX, TXT, CAA and HTTPS at the same name, so that an extra record shows up. SRV and TLSA below a name that starts with an underscore |
+| Not a difference | Order, case of names, how an IPv6 address is written, how a TXT value is split into strings, the order of SVCB parameters, TTL |
+| Left out | SOA, DNSSEC records (RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDS, CDNSKEY and a DS at the top), records below a delegation (glue), and the types that the rules leave out. The output counts them |
+| The servers | The ones the parent zone names and the ones the zone names, each address, over UDP and then TCP, with recursion off. A name server that is named by only one of them is a difference |
+
+### Rules
+
+```sh
+zonewant check example.test.zone --ignore _acme-challenge --ignore 'www TXT' --ignore 'any @ A'
+zonewant check example.test.zone --ignore-file rules.txt
+```
+
+One rule per line:
+
+| Rule | Means |
+|---|---|
+| `NAME` | Leave out this name and everything below it. `*` matches one label |
+| `NAME TYPE` | Leave out this type at this name only |
+| `any NAME TYPE` | The type must exist at the name, with any value. For ALIAS, ANAME and proxied records, where the servers give addresses that change |
+
+`@` is the top of the zone. A name without a final dot is relative to it. Text after `;` or `#` is ignored in a file. A rule for the whole zone is refused.
+
+### Importing a file
+
+```sh
+zonewant import example.test www mail _dmarc > example.test.zone
+```
+
+writes a zone file from what the name servers answer for the names (and the top of the zone, and the name servers in the zone), and `zonewant check` on it finds no difference. A record that the servers disagree on is left out and named on stderr, with exit code 1. `import` writes TXT values in full, so keep the file private. `--names-file` reads the names from a file.
+
+### Options
+
+`zonewant help check` and `zonewant help import` list every option. In short:
+
+| Option | |
+|---|---|
+| `--server ADDRESS` | Ask this server and look up nothing. Can be repeated. The output says that the name servers of the zone were not looked up |
+| `--root ADDRESS` | Start looking up from this server instead of the root servers |
+| `--rate N` | Questions a second for one name server. 100 unless told otherwise, 0 for no limit |
+| `--timeout DURATION` | Time to wait for one reply, 2s unless told otherwise |
+| `--only-ipv4`, `--only-ipv6` | Use one family of addresses. A name server with no address of that family is not asked, and is named |
+| `--show-txt` | Show TXT values in full. Otherwise they are cut after their first characters, with a short id, because they hold tokens |
+| `--json` | Write JSON, see [docs/json.md](docs/json.md) |
+| `--quiet` | Leave out the lines that say what was asked. What was not checked and the last line stay |
+
+`zonewant completions bash|zsh|fish` prints a completion script and `zonewant man` the manual page.
+
+### Pace
+
+A name server that rate limits identical answers cuts or drops the answers to a fast run of "no data" questions, so one server gets 100 questions a second. On a lab of two NSD servers with 500 names (7,000 questions in all):
+
+| | Time | Memory |
+|---|---|---|
+| default, 100 a second per server | 35 s | 15 MB |
+| `--rate 0` | 12 s, with the default rate limiting of NSD 4.12 | 16 MB |
+| `--rate 0`, rate limiting of NSD off | 0.2 s | 16 MB |
+
+Median of three runs in a container on an Apple M4 Max, with other work on the machine. Reading a file of 10,000 records takes 80 ms.
+
+## What it cannot see
+
+- Records under names that are not in the file. That needs a zone transfer. `import` with a list of names is the way.
+- Differences by region or by the address of the asker: two runs from two places can differ without a change.
+- A name server that is both authoritative and a resolver answers with recursion available, and is treated as a cache. Turn recursion off on it.
+- A name server with an address that cannot be reached from here, for example an IPv6 one on a network without IPv6, makes the answer "not checked". `--only-ipv4` leaves those addresses out, and says so.
 
 ## Development
 
@@ -34,7 +149,7 @@ zonewant
 make check
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). `lab/run` tests against NSD, Knot, Unbound, BIND's `named-checkzone` and `dig` in a container.
 
 ## License
 

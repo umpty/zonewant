@@ -1,0 +1,319 @@
+set -uo pipefail
+
+failures=0
+mkdir -p /srv /tmp/out
+cd /srv
+
+pass() { echo "ok    $1"; }
+fail() { echo "FAIL  $1"; failures=$((failures + 1)); }
+
+run() {
+  zonewant "$@" > /tmp/out/stdout 2> /tmp/out/stderr
+  echo $? > /tmp/out/code
+}
+
+expect() {
+  local name=$1 code=$2
+  shift 2
+  run "$@"
+  if [ "$(cat /tmp/out/code)" != "$code" ]; then
+    fail "$name: exit code $(cat /tmp/out/code), want $code"
+    sed 's/^/        /' /tmp/out/stdout /tmp/out/stderr
+    return 1
+  fi
+  pass "$name"
+}
+
+contains() {
+  if ! grep -qF -- "$2" "/tmp/out/$1"; then
+    fail "$1 lacks: $2"
+    sed 's/^/        /' "/tmp/out/$1"
+  fi
+}
+
+lacks() {
+  if grep -qF -- "$2" "/tmp/out/$1"; then
+    fail "$1 has: $2"
+    sed 's/^/        /' "/tmp/out/$1"
+  fi
+}
+
+bigtxt=$(for i in $(seq 1 12); do printf '@ TXT "%s"\n' "$(head -c 200 /dev/zero | tr '\0' "$(printf '%x' $((i % 9 + 1)))")"; done)
+
+served() {
+  local origin=$1 serial=$2 variant=$3
+  cat <<ZONE
+\$ORIGIN $origin.
+\$TTL 300
+@ SOA ns1 hostmaster $serial 3600 600 86400 300
+@ NS ns1
+$([ "$variant" = one ] || echo "@ NS ns2")
+ns1 A 127.0.0.4
+ns2 A 127.0.0.5
+@ MX 10 $([ "$variant" = stale ] && echo old.mail.example.net. || echo mail)
+@ MX 20 mail2.example.net.
+@ TXT "v=spf1 include:_spf.example.net ~all"
+@ CAA 0 issue "ca.example.net"
+@ HTTPS 1 . alpn=h2,h3 ipv4hint=192.0.2.10
+www A 192.0.2.10
+www AAAA 2001:db8::10
+mail A 192.0.2.20
+mail2 CNAME mail.example.net.
+_sip._tcp SRV 10 5 5060 sip
+sip A 192.0.2.30
+shop CNAME www
+_dmarc TXT "v=DMARC1; p=none"
+*.apps A 192.0.2.40
+$bigtxt
+ZONE
+  if [ "$variant" = good ] || [ "$variant" = one ]; then
+    echo "www A 192.0.2.11"
+  else
+    echo '@ TXT "google-site-verification=SECRETMARKER1234567890"'
+  fi
+  if [ "$variant" = stale ]; then
+    echo "@ NS ns3"
+    echo "ns3 A 127.0.0.6"
+  elif [ "$origin" = example.test ]; then
+    echo "@ NS ns3"
+    echo "ns3 A 127.0.0.6"
+  fi
+}
+
+served example.test 2026122801 good > good.zone
+served example.test 2026122701 stale > stale.zone
+served fine.test 2026122801 good | grep -v "ns3" > fine.zone
+served split.test 2026122801 good | grep -v "ns3" > split.zone
+served split.test 2026122801 one | grep -v "ns3" > split-one.zone
+
+cat > root.zone <<ZONE
+\$TTL 300
+. SOA a.root. hostmaster 1 3600 600 86400 300
+. NS a.root.
+a.root. A 127.0.0.2
+test. NS a.nic.test.
+a.nic.test. A 127.0.0.3
+ZONE
+
+cat > test.zone <<ZONE
+\$ORIGIN test.
+\$TTL 300
+@ SOA a.nic hostmaster 1 3600 600 86400 300
+@ NS a.nic
+a.nic A 127.0.0.3
+example NS ns1.example.test.
+example NS ns2.example.test.
+example NS ns3.example.test.
+ns1.example A 127.0.0.4
+ns2.example A 127.0.0.5
+ns3.example A 127.0.0.6
+fine NS ns1.fine.test.
+fine NS ns2.fine.test.
+ns1.fine A 127.0.0.4
+ns2.fine A 127.0.0.5
+split NS ns1.split.test.
+split NS ns2.split.test.
+ns1.split A 127.0.0.4
+ns2.split A 127.0.0.5
+ZONE
+
+nsd_instance() {
+  local dir=$1 address=$2
+  shift 2
+  mkdir -p "/srv/$dir"
+  {
+    printf 'server:\n  ip-address: %s\n  port: 53\n  do-ip6: no\n  zonesdir: "/srv"\n  database: ""\n  pidfile: "/srv/%s/nsd.pid"\n  username: ""\n  verbosity: 0\nremote-control:\n  control-enable: no\n' "$address" "$dir"
+    while [ $# -gt 0 ]; do
+      printf 'zone:\n  name: "%s"\n  zonefile: "%s"\n' "$1" "$2"
+      shift 2
+    done
+  } > "/srv/$dir/nsd.conf"
+  nsd -c "/srv/$dir/nsd.conf" -d > "/srv/$dir/log" 2>&1 &
+}
+
+nsd_instance root 127.0.0.2 . root.zone
+nsd_instance tld 127.0.0.3 test test.zone
+nsd_instance one 127.0.0.4 example.test good.zone fine.test fine.zone split.test split.zone
+nsd_instance stale 127.0.0.6 example.test stale.zone
+nsd_instance other 127.0.0.9 other.test good.zone
+
+mkdir -p /srv/knot/run /srv/knot/data
+cat > /srv/knot/knot.conf <<CONF
+server:
+  listen: 127.0.0.5@53
+  rundir: /srv/knot/run
+database:
+  storage: /srv/knot/data
+zone:
+  - domain: example.test
+    file: /srv/good.zone
+    journal-content: none
+  - domain: fine.test
+    file: /srv/fine.zone
+    journal-content: none
+  - domain: split.test
+    file: /srv/split-one.zone
+    journal-content: none
+CONF
+knotd -c /srv/knot/knot.conf > /srv/knot/log 2>&1 &
+
+mkdir -p /srv/unbound
+cat > /srv/unbound/unbound.conf <<CONF
+server:
+  interface: 127.0.0.7
+  port: 53
+  do-ip6: no
+  username: ""
+  pidfile: "/srv/unbound/pid"
+  access-control: 127.0.0.0/8 allow_snoop
+  domain-insecure: "example.test"
+  local-zone: "test." transparent
+stub-zone:
+  name: "example.test"
+  stub-addr: 127.0.0.4
+CONF
+unbound -d -c /srv/unbound/unbound.conf > /srv/unbound/log 2>&1 &
+
+for _ in $(seq 1 100); do
+  ready=1
+  for address in 127.0.0.2 127.0.0.3 127.0.0.4 127.0.0.5 127.0.0.6 127.0.0.7 127.0.0.9; do
+    dig +time=1 +tries=1 +norec +noall +comments @$address example.test SOA > /tmp/out/probe 2>&1 && grep -q 'status:' /tmp/out/probe || ready=0
+  done
+  [ $ready = 1 ] && break
+  sleep 0.2
+done
+
+echo "--- servers"
+for address in 127.0.0.4 127.0.0.5 127.0.0.6; do
+  printf '%s: ' "$address"
+  dig +norec +noall +comments @$address example.test SOA | grep -o 'flags: [a-z ]*' | head -1
+done
+printf 'unbound: '
+dig +noall +comments @127.0.0.7 www.example.test A | grep -o 'flags: [a-z ]*' | head -1
+dig +noall @127.0.0.7 example.test SOA > /dev/null
+dig +noall @127.0.0.7 example.test NS > /dev/null
+printf 'the big TXT over UDP at 1232: '
+dig +norec +noall +comments +ignore +bufsize=1232 @127.0.0.4 example.test TXT | grep -o 'flags: [a-z ]*' | head -1
+if ! dig +norec +noall +comments +ignore +bufsize=1232 @127.0.0.4 example.test TXT | grep -q 'flags: qr aa tc'; then
+  fail "the big TXT record set is not cut over UDP, so the TCP path is not tried"
+fi
+
+want() {
+  local origin=$1
+  cat <<ZONE
+\$ORIGIN ${origin^^}.
+@ NS NS1
+@ NS ns2.${origin^}.
+$([ "$origin" = example.test ] && echo "@ NS ns3")
+@ MX 10 MAIL
+@ MX 20 mail2.example.net.
+@ TXT "v=spf1 " "include:_spf.example.net ~all"
+@ CAA 0 ISSUE "ca.example.net"
+@ HTTPS 1 . ipv4hint=192.0.2.10 alpn=h2,h3
+www A 192.0.2.11
+www A 192.0.2.10
+www AAAA 2001:0DB8:0:0:0:0:0:10
+Mail A 192.0.2.20
+mail2 CNAME mail.example.net.
+_sip._tcp SRV 10 5 5060 SIP
+sip A 192.0.2.30
+shop CNAME www
+_dmarc TXT "v=DMARC1; p=none"
+*.apps A 192.0.2.40
+$bigtxt
+ZONE
+}
+
+want example.test > example.test.zone
+want fine.test > fine.test.zone
+want split.test > split.test.zone
+
+echo "--- checks"
+if [ -n "${SHOW:-}" ]; then
+  zonewant check example.test.zone --root 127.0.0.2; echo "exit $?"
+  echo ----
+  zonewant check example.test.zone --server 127.0.0.4 --server 127.0.0.5 --server 127.0.0.1 --timeout 500ms --ignore "@ NS"; echo "exit $?"
+  echo ----
+  zonewant check split.test.zone --root 127.0.0.2; echo "exit $?"
+  echo ----
+  zonewant check example.test.zone --root 127.0.0.2 --json | jq -c "{result, servers: [.servers[] | {name, status}], findings: [.findings[] | {kind, name, type, servers}]}"
+  echo ----
+  zonewant import fine.test www mail --root 127.0.0.2 | head -12; echo "exit $?"
+  exit 0
+fi
+expect "two servers that have everything, found through the delegation" 0 check fine.test.zone --root 127.0.0.2
+contains stdout "found 2 name servers: ns1.fine.test, ns2.fine.test"
+contains stdout "Records that are not in the file can only be found by name."
+
+expect "the third server lags" 1 check example.test.zone --root 127.0.0.2
+contains stdout "found 3 name servers"
+contains stdout "www  A    missing 192.0.2.11 on ns3.example.test (1 of 3 servers)"
+contains stdout "MX   have 10 old.mail.example.net.   want 10 mail.example.test. on ns3.example.test (1 of 3 servers)"
+contains stdout 'extra "google-site-verification=..." #'
+lacks stdout SECRETMARKER
+contains stdout "note: the serial of the zone differs"
+
+expect "the parent and the zone list other name servers" 1 check split.test.zone --root 127.0.0.2
+contains stdout "found 2 name servers: ns1.split.test, ns2.split.test"
+contains stdout "ns2.split.test names ns1.split.test, but the parent zone test names ns1.split.test, ns2.split.test"
+
+expect "json" 1 check example.test.zone --root 127.0.0.2 --json
+if ! jq -e '.result == "different" and (.servers | length) == 3 and (.findings | length) == 3 and (.records.differing >= 1)' /tmp/out/stdout > /dev/null; then
+  fail "json document is not as documented"
+  cat /tmp/out/stdout
+fi
+lacks stdout SECRETMARKER
+
+expect "show-txt" 1 check example.test.zone --root 127.0.0.2 --show-txt
+contains stdout "SECRETMARKER1234567890"
+
+expect "two good servers named by address" 0 check example.test.zone --server 127.0.0.4 --server 127.0.0.5 --ignore ns3 --ignore "@ NS"
+contains stdout "were not looked up"
+
+expect "Unbound is a resolver and is not trusted" 3 check example.test.zone --server 127.0.0.7
+contains stdout "not checked: 127.0.0.7:53"
+lacks stdout "missing"
+
+expect "a server without the zone is lame" 1 check example.test.zone --server 127.0.0.4 --server 127.0.0.9 --ignore "@ NS"
+contains stdout "127.0.0.9:53 refuses to answer for the zone (REFUSED)"
+
+expect "nothing listens" 3 check example.test.zone --server 127.0.0.1 --timeout 500ms
+contains stdout "not checked: 127.0.0.1:53: "
+lacks stdout "as they should be on"
+
+echo "www A 192.0.2.1" > nothing.invalid.zone
+expect "unknown zone at the roots" 3 check nothing.invalid.zone --root 127.0.0.2
+contains stderr "no delegation"
+
+echo "--- other programs agree"
+named-checkzone -D example.test /srv/good.zone > normal-form.zone 2> /dev/null
+expect "the normal form that BIND prints is the same" 0 check normal-form.zone --origin example.test --server 127.0.0.4 --server 127.0.0.5 --ignore "ns1" --ignore "ns2" --ignore ns3 --ignore "@ NS"
+
+expect "import" 0 import fine.test www mail mail2 sip _sip._tcp shop _dmarc "*.apps" absent --root 127.0.0.2
+contains stdout "ns1.fine.test."
+cp /tmp/out/stdout imported.zone
+contains stderr "records from 2 name servers"
+if named-checkzone fine.test imported.zone > /tmp/out/named 2>&1; then pass "BIND loads the imported file"; else fail "BIND refuses the imported file"; cat /tmp/out/named; fi
+expect "check of the imported file" 0 check imported.zone --origin fine.test --root 127.0.0.2
+contains stdout "records as they should be"
+
+expect "import with a lagging server" 1 import example.test www mail --root 127.0.0.2
+contains stderr "not written, the name servers answer differently:"
+contains stderr "www A"
+lacks stdout "old.mail"
+
+echo "--- dig agrees on what is missing"
+if [ "$(dig +norec +short @127.0.0.6 www.example.test A | sort | tr '\n' ' ')" = "192.0.2.10 " ] && [ "$(dig +norec +short @127.0.0.4 www.example.test A | sort | tr '\n' ' ')" = "192.0.2.10 192.0.2.11 " ]; then
+  pass "dig sees the same difference"
+else
+  fail "dig does not see the difference"
+fi
+
+pkill nsd knotd unbound > /dev/null 2>&1 || true
+
+if [ "$failures" -ne 0 ]; then
+  echo "$failures failed"
+  exit 1
+fi
+
+echo "all passed"
