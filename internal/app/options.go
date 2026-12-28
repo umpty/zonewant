@@ -58,7 +58,7 @@ type options struct {
 	rate       int
 	maxTime    time.Duration
 	progress   func(done, total int)
-	announce   func(questions, servers int)
+	announce   func(questions, servers, workers int, slowest time.Duration)
 }
 
 type definition struct {

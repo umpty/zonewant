@@ -90,6 +90,7 @@ On the reference machine, an Apple M4 Max, measured while other work ran on it (
 - **Exit codes.** 0 equal, 1 different, 2 wrong usage, 3 could not check: the handbook asks for 3, and 2 stays for usage errors.
 - **Authority bit and recursion.** A reply counts only when AA is set and RA is not. A resolver that copies the bit of its upstream (Unbound with a stub zone does) is caught by RA. The price is that a server that is both authoritative and a resolver gives exit code 3 until its recursion is off.
 - **Names of the file only.** For every name in the file the tool asks the types of the file and A, AAAA, CNAME, MX, TXT, SRV, CAA, SSHFP, NAPTR, HTTPS, SVCB, TLSA, DNAME, PTR, LOC and URI, NS at the top, and NS and DS at a delegation, so a record of another type at the same name shows as extra. What it does not ask is named in the output.
+- **Types that a provider refuses.** A refused type that is not in the file is named for that server and does not decide the result. One that is in the file does.
 - **One list of servers.** Every address of every name server, from the glue of the parent and from the zone itself. A difference between them is a finding.
 - **TXT values are joined** before they are compared. Strings of one TXT record are separate in DNS, but every use of them (SPF, DKIM, verification) reads their concatenation.
 - **The pace.** 100 questions a second per server, because a name server that rate limits identical answers (NSD does by default) answers a fast burst of "no data" replies with cut or lost answers.

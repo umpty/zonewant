@@ -206,7 +206,7 @@ func Compare(fleet *Fleet, answers map[*Server]map[Question]*Answer, zone *zonef
 	result.delegation(live)
 	result.glue()
 	result.serials(live)
-	result.notAsked()
+	result.notAsked(answers, zone, set)
 
 	if result.Wanted == 0 && len(wants) == 0 {
 		result.Gaps = append(result.Gaps, "the file holds no record to compare")
@@ -567,7 +567,7 @@ func (result *Result) finish() {
 	switch {
 	case len(result.Findings) > 0:
 		result.Verdict = Different
-	case len(result.Gaps) > 0 || len(result.Fleet.Live()) == 0:
+	case len(result.Gaps) > 0 || result.Unknown > 0 || len(result.Fleet.Live()) == 0:
 		result.Verdict = NotChecked
 	default:
 		result.Verdict = Equal
@@ -617,11 +617,21 @@ func addrList(addrs []netip.Addr) string {
 
 // notAsked says what the check leaves alone, so that no line of the output
 // suggests more than was looked at.
-func (result *Result) notAsked() {
+func (result *Result) notAsked(answers map[*Server]map[Question]*Answer, zone *zonefile.Zone, set *rules.Set) {
 	fleet := result.Fleet
 
-	names := make([]string, 0, len(ProbeTypes("")))
-	for _, kind := range ProbeTypes("") {
+	asked := map[uint16]bool{}
+
+	for _, byQuestion := range answers {
+		for question := range byQuestion {
+			asked[question.Type] = true
+		}
+	}
+
+	kinds := slices.Sorted(maps.Keys(asked))
+	names := make([]string, 0, len(kinds))
+
+	for _, kind := range kinds {
 		names = append(names, dns.TypeToString[kind])
 	}
 
@@ -630,6 +640,12 @@ func (result *Result) notAsked() {
 		"at a name of the file, any type but "+strings.Join(names, ", ")+" and what the file holds",
 		"at a delegation, any type but NS and DS",
 	)
+
+	if left := leftOut(zone, set); len(left) > 0 {
+		result.NotAsked = append(result.NotAsked, fmt.Sprintf("%d questions that the rules left out: %s", len(left), listQuestions(left, zone.Origin)))
+	}
+
+	result.skippedTypes()
 
 	if fleet.Explicit {
 		result.NotAsked = append(result.NotAsked, "the name servers of the zone, only the servers that were named")
@@ -641,5 +657,69 @@ func (result *Result) notAsked() {
 
 	if fleet.Family != discover.Both {
 		result.NotAsked = append(result.NotAsked, "the addresses of the other family of addresses, "+familyName(fleet.Family)+" only")
+	}
+}
+
+// leftOut returns the questions that the rules removed.
+func leftOut(zone *zonefile.Zone, set *rules.Set) []Question {
+	asked := Questions(zone, set)
+
+	var left []Question
+
+	for _, question := range Questions(zone, rules.New(zone.Origin)) {
+		if _, found := slices.BinarySearchFunc(asked, question, compareQuestions); !found {
+			left = append(left, question)
+		}
+	}
+
+	for _, target := range set.Any() {
+		question := Question{Name: target.Name, Type: target.Type}
+		if _, found := slices.BinarySearchFunc(asked, question, compareQuestions); !found && !slices.Contains(left, question) {
+			left = append(left, question)
+		}
+	}
+
+	return left
+}
+
+func listQuestions(questions []Question, origin string) string {
+	const shown = 6
+
+	parts := make([]string, 0, shown)
+
+	for _, question := range questions[:min(shown, len(questions))] {
+		name := "@"
+		if question.Name != origin {
+			name = strings.TrimSuffix(question.Name, "."+origin)
+		}
+
+		parts = append(parts, dns.TypeToString[question.Type]+" at "+name)
+	}
+
+	text := strings.Join(parts, ", ")
+	if len(questions) > shown {
+		text += fmt.Sprintf(", and %d more", len(questions)-shown)
+	}
+
+	return text
+}
+
+// skippedTypes names, for each server, the types that it did not give and
+// that the file does not hold.
+func (result *Result) skippedTypes() {
+	for _, server := range result.Fleet.Servers {
+		skipped := server.Skipped()
+		if len(skipped) == 0 {
+			continue
+		}
+
+		kinds := slices.Sorted(maps.Keys(skipped))
+		names := make([]string, len(kinds))
+
+		for index, kind := range kinds {
+			names[index] = dns.TypeToString[kind]
+		}
+
+		result.Notes = append(result.Notes, fmt.Sprintf("%s: not asked by this server: %s (the first reason: %s)", server.Label, strings.Join(names, ", "), skipped[kinds[0]]))
 	}
 }

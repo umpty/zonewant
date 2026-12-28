@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -69,6 +70,8 @@ type Server struct {
 	asked    int
 	missed   int
 	firstErr string
+	skipped  map[uint16]string
+	slowest  time.Duration
 }
 
 // Question is one name and type that is asked.
@@ -112,8 +115,10 @@ type Base struct {
 	// with the number of questions answered and the number to ask.
 	Progress func(done, total int)
 	// Announce, when set, is called once before the questions are asked, with
-	// the number of questions for each server and the number of servers.
-	Announce func(questions, servers int)
+	// the number of questions for each server, the number of servers, the
+	// number of questions that are open at one time, and the longest time
+	// that a reply took so far.
+	Announce func(questions, servers, workers int, slowest time.Duration)
 }
 
 // Fleet is the set of servers of one zone.
@@ -126,6 +131,10 @@ type Fleet struct {
 	Intercepted bool
 	// InterceptedBy says what showed it.
 	InterceptedBy string
+	// optional holds the types that the file does not hold: a server that does
+	// not give them is named, and does not decide the result.
+	optional map[uint16]bool
+
 	// Unreached names servers that could not be asked at all, with the reason.
 	Unreached []string
 	// Glue lists the name servers whose addresses at the parent differ from
@@ -133,6 +142,11 @@ type Fleet struct {
 	Glue []GlueDifference
 
 	base Base
+}
+
+// SetOptional says which types are not in the file.
+func (fleet *Fleet) SetOptional(types map[uint16]bool) {
+	fleet.optional = types
 }
 
 // Gather finds the name servers of the zone and asks each of them for the top
@@ -448,7 +462,7 @@ func (fleet *Fleet) AskAll(ctx context.Context, questions []Question) map[*Serve
 	)
 
 	if fleet.base.Announce != nil {
-		fleet.base.Announce(len(questions), len(live))
+		fleet.base.Announce(len(questions), len(live), fleet.workers(), slowest(live))
 	}
 
 	stop := fleet.report(&done, len(live)*len(questions))
@@ -529,9 +543,29 @@ func (fleet *Fleet) report(done *atomic.Int64, total int) (stop func()) {
 	}
 }
 
+func (fleet *Fleet) workers() int {
+	if fleet.base.PerServer > 0 {
+		return fleet.base.PerServer
+	}
+
+	return defaultParallel
+}
+
+func slowest(live []*Server) time.Duration {
+	var slowest time.Duration
+
+	for _, server := range live {
+		server.mutex.Lock()
+		slowest = max(slowest, server.slowest)
+		server.mutex.Unlock()
+	}
+
+	return slowest
+}
+
 func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Question) *Answer {
 	if server.failures.Load() >= deadAfter {
-		server.note("not asked: the server stopped answering")
+		server.note(question, "not asked: the server stopped answering")
 
 		return &Answer{Problem: "not asked: the server stopped answering", Status: NoAnswer}
 	}
@@ -540,31 +574,78 @@ func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Questio
 		return &Answer{Problem: "stopped", Status: NoAnswer}
 	}
 
+	started := time.Now()
 	reply, err := fleet.base.Client.Ask(ctx, server.Addr, question.Name, question.Type, false)
+
+	var answer *Answer
+
 	if err != nil {
-		if !errors.Is(err, dnsio.ErrBadReply) {
-			server.failures.Add(1)
-		}
-
-		reason := reasonOf(err, server.Addr)
-		server.note(reason)
-
-		return &Answer{Problem: reason, Status: NoAnswer}
-	}
-
-	server.failures.Store(0)
-
-	answer := interpret(reply, fleet.Origin, question)
-	if answer.Problem != "" {
-		server.note(answer.Problem)
+		answer = &Answer{Problem: reasonOf(err, server.Addr), Status: NoAnswer}
 	} else {
-		server.noteOK()
+		answer = interpret(reply, fleet.Origin, question)
+		server.timed(time.Since(started))
 	}
+
+	fleet.account(server, question, answer, err)
 
 	return answer
 }
 
-func (server *Server) note(reason string) {
+// account counts the answer. A problem with a type that the file does not hold
+// is not held against the server: it is named, as a type that this server does
+// not give.
+func (fleet *Fleet) account(server *Server, question Question, answer *Answer, err error) {
+	if answer.Problem != "" && fleet.optional[question.Type] && answer.Status != NotAuthoritative && !errors.Is(err, context.Canceled) {
+		server.skip(question.Type, answer.Problem)
+
+		return
+	}
+
+	if err != nil && !errors.Is(err, dnsio.ErrBadReply) {
+		server.failures.Add(1)
+	}
+
+	if err == nil {
+		server.failures.Store(0)
+	}
+
+	if answer.Problem != "" {
+		server.note(question, answer.Problem)
+	} else {
+		server.noteOK()
+	}
+}
+
+func (server *Server) skip(kind uint16, reason string) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	if server.skipped == nil {
+		server.skipped = map[uint16]string{}
+	}
+
+	if _, ok := server.skipped[kind]; !ok {
+		server.skipped[kind] = reason
+	}
+}
+
+// Skipped returns the types that the server did not give, with the reason.
+func (server *Server) Skipped() map[uint16]string {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	return maps.Clone(server.skipped)
+}
+
+// timed keeps the longest time that a reply took.
+func (server *Server) timed(took time.Duration) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	server.slowest = max(server.slowest, took)
+}
+
+func (server *Server) note(question Question, reason string) {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
 
@@ -572,7 +653,7 @@ func (server *Server) note(reason string) {
 	server.missed++
 
 	if server.firstErr == "" {
-		server.firstErr = reason
+		server.firstErr = dns.TypeToString[question.Type] + ": " + reason
 	}
 }
 

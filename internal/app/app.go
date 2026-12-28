@@ -19,6 +19,7 @@ import (
 	"github.com/umpty/zonewant/internal/check"
 	"github.com/umpty/zonewant/internal/discover"
 	"github.com/umpty/zonewant/internal/dnsio"
+	"github.com/umpty/zonewant/internal/plan"
 	"github.com/umpty/zonewant/internal/render"
 	"github.com/umpty/zonewant/internal/rules"
 	"github.com/umpty/zonewant/internal/zonefile"
@@ -365,22 +366,19 @@ func withLimit(ctx context.Context, settings *options) (context.Context, context
 	return context.WithTimeout(ctx, settings.maxTime)
 }
 
-// announce says how many questions are coming and how long they take at the
-// pace that was asked, when that is long.
-func announce(streams Streams, settings *options) func(questions, servers int) {
-	return func(questions, servers int) {
-		if settings.rate <= 0 {
-			return
-		}
-
-		estimate := time.Duration(questions) * time.Second / time.Duration(settings.rate)
+// announce says how many questions are coming and how long they take, from the
+// pace that was asked for and the time that the first replies took, when that
+// is long.
+func announce(streams Streams, settings *options) func(questions, servers, workers int, slowest time.Duration) {
+	return func(questions, servers, workers int, slowest time.Duration) {
+		estimate := plan.Estimate(questions, settings.rate, workers, slowest)
 		if estimate < announceAfter {
 			return
 		}
 
-		streams.sayf("zonewant: %d questions for each of %d servers, about %s at %d a second", questions, servers, estimate.Round(time.Second), settings.rate)
+		streams.sayf("zonewant: %d questions for each of %d servers, about %s at %d a second and %s a reply", questions, servers, estimate.Round(time.Second), settings.rate, slowest.Round(time.Millisecond))
 
-		if settings.maxTime > 0 && estimate > settings.maxTime {
+		if !plan.Fits(estimate, settings.maxTime) {
 			streams.sayf("zonewant: that is more than --max-time %s: the run will stop before it is done, and nothing is compared. Raise --max-time or --rate", settings.maxTime)
 		}
 	}

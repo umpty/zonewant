@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -163,11 +164,16 @@ type Target struct {
 	Type uint16
 }
 
-// Any lists the types that a rule asks to exist, in the order of the rules.
+// Any lists the types that a rule asks to exist, in the order of the rules. A
+// rule with a star loosens the names of the file that it matches, and asks
+// nothing of its own: it is not in the list.
 func (set *Set) Any() []Target {
-	out := make([]Target, len(set.any))
-	for index, each := range set.any {
-		out[index] = Target{Name: each.full, Type: each.kind}
+	out := make([]Target, 0, len(set.any))
+
+	for _, each := range set.any {
+		if !slices.Contains(each.name, wildcard) {
+			out = append(out, Target{Name: each.full, Type: each.kind})
+		}
 	}
 
 	return out

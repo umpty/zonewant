@@ -75,7 +75,7 @@ Run it from a network that lets port 53 through, or from a server. The question 
 
 ### What is compared
 
-The tool keeps one list of what it asks, and "as they should be" is only said about that list. The output has a `Not asked:` line (and `not_asked` in JSON) that names the rest.
+The tool keeps one list of what it asks, and "as they should be" is only said about that list. The output has a `Not asked:` line (and `not_asked` in JSON) that names the rest: the types that were not asked, and the questions that the rules left out.
 
 | | |
 |---|---|
@@ -86,9 +86,11 @@ The tool keeps one list of what it asks, and "as they should be" is only said ab
 | Left out | SOA, DNSSEC records (RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDS, CDNSKEY and a DS at the top), records below a delegation (glue), and what the rules leave out. The output counts them |
 | The parent | When the servers of the zone also hold the parent zone, what the parent says cannot be seen. The output says so, and `parent_seen` is false. It is never guessed |
 
+A name server that refuses a type that the file does not hold (it answers NOTIMP, REFUSED or SERVFAIL, or is silent) is named in a note, `not asked by this server`, and does not decide the result. A type that the file holds stays "not checked" on such a server.
+
 A file that lists no NS record at the top still gets the name servers asked: the NS records that the servers have are extra, unless a rule leaves them out (`--ignore '@ NS'`).
 
-Before a large run it says how many questions are coming and how long that takes at the pace: `--rate` changes the pace, and `--max-time` (30 minutes) stops the whole run, with nothing compared.
+Before a large run it says how many questions are coming and how long that takes, from the pace and from the time that the first replies took, so that it is right for a far server too: `--rate` changes the pace, and `--max-time` (30 minutes) stops the whole run, with nothing compared.
 
 ### Rules
 
@@ -103,7 +105,7 @@ One rule per line:
 |---|---|
 | `NAME` | Leave out this name and everything below it. `*` matches one label |
 | `NAME TYPE` | Leave out this type at this name only |
-| `any NAME TYPE` | The type must exist at the name, with any value. It is a wanted record of its own, also when the file holds nothing of that type there. For ALIAS, ANAME and proxied records, where the servers give addresses that change. A line with ALIAS or ANAME in the file itself is not a zone file line: remove it and use the rule |
+| `any NAME TYPE` | The type must exist at the name, with any value. It is a wanted record of its own, also when the file holds nothing of that type there. With a star in the name it loosens every name of the file that it matches and asks nothing of its own. For ALIAS, ANAME and proxied records, where the servers give addresses that change. A line with ALIAS or ANAME in the file itself is not a zone file line: remove it and use the rule |
 
 `@` is the top of the zone. A name without a final dot is relative to it. Text after `;` or `#` is ignored in a file. A rule for the whole zone is refused.
 
