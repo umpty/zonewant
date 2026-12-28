@@ -179,6 +179,14 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 		return
 	}
 
+	server.disguise(reply, writer.RemoteAddr())
+
+	discard(writer.WriteMsg(reply))
+}
+
+// disguise changes the reply as the behavior says: a cache, a resolver, a
+// reply to another question, or a reply that is cut over UDP.
+func (server *Server) disguise(reply *dns.Msg, from net.Addr) {
 	if server.behavior == Cache {
 		reply.Authoritative = false
 	}
@@ -191,11 +199,10 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 		reply.RecursionAvailable = true
 	}
 
-	if _, udp := writer.RemoteAddr().(*net.UDPAddr); udp && (server.behavior == TruncateUDP || server.behavior == CutWithoutTCP) && len(reply.Answer) > 0 {
+	_, udp := from.(*net.UDPAddr)
+	if udp && (server.behavior == TruncateUDP || server.behavior == CutWithoutTCP) && len(reply.Answer) > 0 {
 		reply.Answer, reply.Truncated = nil, true
 	}
-
-	discard(writer.WriteMsg(reply))
 }
 
 // respond fills the reply as the behavior says, and tells whether to send it.
