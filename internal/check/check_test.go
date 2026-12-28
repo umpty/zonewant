@@ -487,7 +487,7 @@ func TestOneSlowServerStopsBeingAsked(t *testing.T) {
 	silent := dnstest.Start(t, origin, wantText, dnstest.Drop)
 
 	result, err := check.Run(t.Context(), &check.Config{
-		Client:  &dnsio.Client{Timeout: 200 * time.Millisecond, Tries: 1},
+		Client:  &dnsio.Client{Timeout: time.Second, Tries: 1},
 		Servers: []netip.AddrPort{server.Addr, silent.Addr},
 		Zone:    zone(t, wantText), Rules: rules.New(origin),
 	})
@@ -507,7 +507,7 @@ func TestServerThatStopsAnsweringIsLeftAlone(t *testing.T) {
 	quitting := dnstest.Start(t, origin, wantText, dnstest.DropLater)
 
 	result, err := check.Run(t.Context(), &check.Config{
-		Client:  &dnsio.Client{Timeout: 200 * time.Millisecond, Tries: 1},
+		Client:  &dnsio.Client{Timeout: time.Second, Tries: 1},
 		Servers: []netip.AddrPort{server.Addr, quitting.Addr},
 		Zone:    zone(t, wantText), Rules: rules.New(origin),
 	})

@@ -1,0 +1,102 @@
+package importer_test
+
+import (
+	"maps"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+
+	"github.com/umpty/zonewant/internal/check"
+	"github.com/umpty/zonewant/internal/dnsio"
+	"github.com/umpty/zonewant/internal/dnstest"
+	"github.com/umpty/zonewant/internal/importer"
+)
+
+const (
+	origin = "example.test."
+	top    = `
+@ SOA ns1 host 1 3600 600 86400 300
+ns1 A 127.0.0.1
+@ NS ns1
+www A 192.0.2.1
+www SSHFP 1 1 123456789ABCDEF67890123456789ABCDEF67890
+`
+	sub = "sub NS ns.sub\n"
+)
+
+func delegation(address string) string {
+	return "ns.sub A " + address + "\n" + sub
+}
+
+func build(t *testing.T, names []string, servers ...*dnstest.Server) *importer.Result {
+	t.Helper()
+
+	addrs := make([]netip.AddrPort, len(servers))
+	for index, server := range servers {
+		addrs[index] = server.Addr
+	}
+
+	fleet, err := check.Gather(t.Context(), &check.Base{
+		Origin: origin, Client: &dnsio.Client{Timeout: 5 * time.Second, Tries: 1}, Servers: addrs,
+	})
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+
+	answers := fleet.AskAll(t.Context(), importer.Delegations(origin, names))
+	delegated := importer.Found(fleet, answers, names)
+
+	for server, found := range fleet.AskAll(t.Context(), importer.Questions(origin, names, delegated)) {
+		maps.Copy(answers[server], found)
+	}
+
+	return importer.Build(fleet, answers, names, delegated)
+}
+
+func TestTheGlueOfADelegationIsWritten(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, origin, top+delegation("192.0.2.77"), dnstest.Normal)
+	got := build(t, []string{origin, "www.example.test.", "sub.example.test."}, server)
+
+	if !strings.Contains(got.Text, "ns.sub.example.test.\t300\tIN\tA\t192.0.2.77") || !strings.Contains(got.Text, "sub.example.test.\t300\tIN\tNS") {
+		t.Errorf("zone file:\n%s", got.Text)
+	}
+
+	if strings.Contains(got.Text, "ns.sub.example.test.\t300\tIN\tA\t192.0.2.77\nns.sub") {
+		t.Errorf("a line twice:\n%s", got.Text)
+	}
+}
+
+func TestGlueThatTheServersDisagreeOnIsLeftOutAndNamed(t *testing.T) {
+	t.Parallel()
+
+	one := dnstest.Start(t, origin, top+delegation("192.0.2.77"), dnstest.Normal)
+	two := dnstest.Start(t, origin, top+delegation("192.0.2.78"), dnstest.Normal)
+	got := build(t, []string{origin, "sub.example.test."}, one, two)
+
+	if strings.Contains(got.Text, "IN\tA\t192.0.2.7") || !strings.Contains(strings.Join(got.Disagree, "\n"), "glue of sub NS") {
+		t.Errorf("disagree = %v, zone file:\n%s", got.Disagree, got.Text)
+	}
+}
+
+func TestARecordWithoutAUsableAnswerOfEveryServerIsLeftOut(t *testing.T) {
+	t.Parallel()
+
+	one := dnstest.Start(t, origin, top, dnstest.Normal)
+	two := dnstest.Start(t, origin, top, dnstest.Normal)
+	two.Reject(dns.RcodeServerFailure, dns.TypeSSHFP)
+
+	got := build(t, []string{origin, "www.example.test."}, one, two)
+
+	if strings.Contains(got.Text, "SSHFP") || !strings.Contains(strings.Join(got.Gaps, "\n"), "www SSHFP") {
+		t.Errorf("gaps = %v, zone file:\n%s", got.Gaps, got.Text)
+	}
+
+	if !strings.Contains(got.Text, "www.example.test.\t300\tIN\tA\t192.0.2.1") {
+		t.Errorf("a record that both gave is missing:\n%s", got.Text)
+	}
+}

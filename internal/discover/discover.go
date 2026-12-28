@@ -155,8 +155,6 @@ func (resolver *Resolver) Fill(ctx context.Context, hosts []Host) ([]Host, error
 		addrs, err := resolver.Addrs(ctx, host.Name)
 		if err != nil {
 			failed = append(failed, fmt.Errorf("%s: %w", host.Name, err))
-
-			continue
 		}
 
 		out[index].Addrs = addrs
@@ -181,12 +179,12 @@ func (resolver *Resolver) lookup(ctx context.Context, name string, depth int) ([
 
 	var found []netip.Addr
 
-	var failure error
+	var failures []error
 
 	for _, kind := range resolver.addressTypes() {
 		got, err := resolver.addrsOfType(ctx, name, kind, depth)
 		if err != nil {
-			failure = err
+			failures = append(failures, fmt.Errorf("%s: %w", dns.TypeToString[kind], err))
 
 			continue
 		}
@@ -194,15 +192,15 @@ func (resolver *Resolver) lookup(ctx context.Context, name string, depth int) ([
 		found = append(found, got...)
 	}
 
-	if len(found) == 0 {
-		if failure == nil {
-			failure = ErrNoAddress
-		}
-
-		return nil, failure
+	if len(found) == 0 && len(failures) == 0 {
+		return nil, ErrNoAddress
 	}
 
 	found = sorted(found)
+
+	if len(failures) > 0 {
+		return found, fmt.Errorf("the addresses of %s are not all known: %w", name, errors.Join(failures...))
+	}
 
 	resolver.mutex.Lock()
 
@@ -336,7 +334,7 @@ func (resolver *Resolver) serversOf(ctx context.Context, hosts []Host, depth int
 
 	for _, host := range hosts {
 		addrs, err := resolver.lookup(ctx, host.Name, depth+1)
-		if err != nil {
+		if len(addrs) == 0 {
 			last = err
 
 			continue

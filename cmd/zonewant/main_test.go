@@ -492,7 +492,7 @@ func TestIgnoreRulesFromOptionsAndFile(t *testing.T) {
 	arguments = append(arguments, "--ignore-file", rules)
 
 	got := execute(t, binary, "", arguments...)
-	if got.code != 1 || strings.Contains(got.stdout, "_acme-challenge") || strings.Contains(got.stdout, "www ") {
+	if got.code != 1 || strings.Contains(findings(got.stdout), "_acme-challenge") || strings.Contains(findings(got.stdout), "www ") {
 		t.Fatalf("with a file: %+v", got)
 	}
 
@@ -882,4 +882,17 @@ func TestAZoneFileNamesItsZoneBySOA(t *testing.T) {
 
 	got := execute(t, binary, "", append([]string{check, path, ignoreFlag, "ns1"}, servers(t, header+body)...)...)
 	expect(t, "stdout", got.stdout, "example.test: asked")
+}
+
+// findings returns the output without the line that names what was not asked.
+func findings(output string) string {
+	var kept []string
+
+	for line := range strings.SplitSeq(output, "\n") {
+		if !strings.HasPrefix(line, "Not asked:") {
+			kept = append(kept, line)
+		}
+	}
+
+	return strings.Join(kept, "\n")
 }

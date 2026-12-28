@@ -167,19 +167,32 @@ func Build(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*che
 		case stateDiffer:
 			result.Disagree = append(result.Disagree, label(question, fleet.Origin))
 		case stateSame:
-			lines = append(lines, linesOf(items)...)
-			lines = append(lines, glueLines(live, answers, question)...)
-
-			if wildcard(fleet, live, answers, question, items) {
-				result.Wildcards = append(result.Wildcards, label(question, fleet.Origin))
-			}
+			lines = append(lines, result.keep(fleet, live, answers, question, items)...)
 		}
 	}
 
+	lines = slices.CompactFunc(sortLines(lines, fleet.Origin), func(a, b line) bool { return a.name == b.name && a.kind == b.kind && a.key == b.key })
 	result.Records = len(lines)
 	result.Text = text(fleet, live, lines)
 
 	return result
+}
+
+// keep takes the records that every server gave, and the glue, and notes the
+// glue that differs and the records that a wildcard gives.
+func (result *Result) keep(fleet *check.Fleet, live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, question check.Question, items []check.Item) []line {
+	lines := linesOf(items)
+
+	glue, same := glueLines(live, answers, question)
+	if !same {
+		result.Disagree = append(result.Disagree, "glue of "+label(question, fleet.Origin))
+	}
+
+	if wildcard(fleet, live, answers, question, items) {
+		result.Wildcards = append(result.Wildcards, label(question, fleet.Origin))
+	}
+
+	return append(lines, glue...)
 }
 
 type line struct {
@@ -274,25 +287,45 @@ func childOf(name, origin string) bool {
 	return parent == origin
 }
 
-// glueLines returns the glue that the referral of a delegation gave, as far as
-// every server gave the same.
-func glueLines(live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, question check.Question) []line {
+// glueLines returns the glue that the referral of a delegation gave, when
+// every server gave the same. It tells whether they did.
+func glueLines(live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, question check.Question) (lines []line, same bool) {
 	if question.Type != dns.TypeNS || len(live) == 0 {
-		return nil
+		return nil, true
 	}
 
 	first := answers[live[0]][question]
 	if first == nil {
-		return nil
+		return nil, true
 	}
 
-	var items []check.Item
+	for _, server := range live[1:] {
+		other := answers[server][question]
+		if other == nil || !sameGlue(first.Glue, other.Glue) {
+			return nil, false
+		}
+	}
 
+	items := make([]check.Item, 0, len(first.Glue))
 	for _, item := range first.Glue {
 		items = append(items, item)
 	}
 
-	return linesOf(items)
+	return linesOf(items), true
+}
+
+func sameGlue(a, b map[string]check.Item) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for key := range a {
+		if _, ok := b[key]; !ok {
+			return false
+		}
+	}
+
+	return true
 }
 
 func linesOf(items []check.Item) []line {
@@ -323,9 +356,19 @@ func compareLines(a, b line, origin string) int {
 	}
 }
 
-func text(fleet *check.Fleet, live []*check.Server, lines []line) string {
-	slices.SortFunc(lines, func(a, b line) int { return compareLines(a, b, fleet.Origin) })
+func sortLines(lines []line, origin string) []line {
+	slices.SortFunc(lines, func(a, b line) int {
+		if byName := compareLines(a, b, origin); byName != 0 {
+			return byName
+		}
 
+		return strings.Compare(a.text, b.text)
+	})
+
+	return lines
+}
+
+func text(fleet *check.Fleet, live []*check.Server, lines []line) string {
 	var out strings.Builder
 
 	fmt.Fprintf(&out, "$ORIGIN %s\n", fleet.Origin)

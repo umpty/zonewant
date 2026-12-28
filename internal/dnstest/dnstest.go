@@ -43,6 +43,7 @@ const (
 	NoEDNS
 	CutWithoutTCP
 	CutAlways
+	MismatchLater
 )
 
 // Server is a name server for one or more zones.
@@ -55,6 +56,7 @@ type Server struct {
 	questions atomic.Int64
 	mutex     sync.Mutex
 	zones     sync.RWMutex
+	rejected  map[uint16]int
 	asked     []string
 	servers   []*dns.Server
 }
@@ -203,7 +205,7 @@ func (server *Server) disguise(reply *dns.Msg, from net.Addr) {
 		reply.Authoritative = false
 	}
 
-	if server.behavior == Mismatch {
+	if server.behavior == Mismatch || server.behavior == MismatchLater && server.questions.Load() > answeredBeforeSilence {
 		reply.Question[0].Name = "other.test."
 	}
 
@@ -223,8 +225,29 @@ func (server *Server) cuts(from net.Addr) bool {
 	return server.behavior == CutAlways || udp && (server.behavior == TruncateUDP || server.behavior == CutWithoutTCP)
 }
 
+// Reject makes the server answer the types with the response code, as a
+// provider does that refuses unusual types.
+func (server *Server) Reject(rcode int, kinds ...uint16) {
+	server.zones.Lock()
+	defer server.zones.Unlock()
+
+	if server.rejected == nil {
+		server.rejected = map[uint16]int{}
+	}
+
+	for _, kind := range kinds {
+		server.rejected[kind] = rcode
+	}
+}
+
 // respond fills the reply as the behavior says, and tells whether to send it.
 func (server *Server) respond(request, reply *dns.Msg, name string, kind uint16) bool {
+	if rcode, ok := server.rejected[kind]; ok {
+		reply.Rcode = rcode
+
+		return true
+	}
+
 	switch server.behavior {
 	case Drop:
 		return false
@@ -246,7 +269,7 @@ func (server *Server) respond(request, reply *dns.Msg, name string, kind uint16)
 		reply.Rcode = dns.RcodeRefused
 	case Fail:
 		reply.Rcode = dns.RcodeServerFailure
-	case Normal, Cache, TruncateUDP, CutWithoutTCP, CutAlways, Resolver, Mismatch:
+	case Normal, Cache, TruncateUDP, CutWithoutTCP, CutAlways, Resolver, Mismatch, MismatchLater:
 		server.answer(reply, name, kind)
 	}
 

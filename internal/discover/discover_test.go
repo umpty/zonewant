@@ -3,8 +3,11 @@ package discover_test
 import (
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 
 	"github.com/umpty/zonewant/internal/discover"
 	"github.com/umpty/zonewant/internal/dnsio"
@@ -307,5 +310,31 @@ func TestAddressesAreCached(t *testing.T) {
 
 	if _, err := resolver.Addrs(t.Context(), "NS2.example.net"); err != nil || resolver.Budget != used {
 		t.Errorf("second lookup: %v", err)
+	}
+}
+
+func TestAFailedLookupOfOneFamilyIsNotSwallowed(t *testing.T) {
+	t.Parallel()
+
+	resolver := chain(t)
+	flawed := dnstest.Start(t, "net.", netZone, dnstest.Normal)
+	flawed.Reject(dns.RcodeServerFailure, dns.TypeAAAA)
+
+	route := resolver.Client.Route
+	resolver.Client.Route = func(server netip.AddrPort) netip.AddrPort {
+		if server.Addr() == netip.MustParseAddr("192.0.2.3") {
+			return flawed.Addr
+		}
+
+		return route(server)
+	}
+
+	addrs, err := resolver.Addrs(t.Context(), "ns2.example.net.")
+	if len(addrs) != 1 || err == nil || !strings.Contains(err.Error(), "AAAA") {
+		t.Errorf("Addrs = %v, %v: the failure of AAAA has to come back with the address", addrs, err)
+	}
+
+	if _, again := resolver.Addrs(t.Context(), "ns2.example.net."); again == nil {
+		t.Error("an incomplete answer was kept as a complete one")
 	}
 }
