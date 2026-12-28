@@ -46,9 +46,23 @@ func (c *Client) Once(ctx context.Context, server netip.AddrPort, name string, k
 
 // Ask sends one question without recursion, unless recursion is true, and
 // returns the reply. A reply that is cut, or no reply over UDP, is followed by
-// a question over TCP.
+// a question over TCP, and a server that does not know EDNS is asked again
+// without it.
 func (c *Client) Ask(ctx context.Context, server netip.AddrPort, name string, kind uint16, recursion bool) (*dns.Msg, error) {
-	asked := question(name, kind, recursion)
+	reply, err := c.exchangeAll(ctx, server, question(name, kind, recursion))
+	if err == nil && (reply.Rcode == dns.RcodeFormatError || reply.Rcode == dns.RcodeNotImplemented) {
+		plain := question(name, kind, recursion)
+		plain.Extra = nil
+
+		if again, retryErr := c.exchangeAll(ctx, server, plain); retryErr == nil {
+			return again, nil
+		}
+	}
+
+	return reply, err
+}
+
+func (c *Client) exchangeAll(ctx context.Context, server netip.AddrPort, asked *dns.Msg) (*dns.Msg, error) {
 	target := c.target(server)
 
 	reply, err := c.udp(ctx, asked, target)

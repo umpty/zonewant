@@ -54,6 +54,7 @@ type options struct {
 	onlyIPv4   bool
 	onlyIPv6   bool
 	rate       int
+	progress   func(done, total int)
 }
 
 type definition struct {

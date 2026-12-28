@@ -3,6 +3,7 @@ package zonefile_test
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -244,4 +245,71 @@ func FuzzParse(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestReadsAnExportOfAProvider(t *testing.T) {
+	t.Parallel()
+
+	zone := parse(t, `; Exported on 2026-12-28
+$ORIGIN example.com.
+$TTL 1h30m
+@	IN	SOA	ns1.example.net. hostmaster.example.net. (
+			2026122801 ; serial
+			7200       ; refresh
+			3600       ; retry
+			1209600    ; expire
+			300 )      ; minimum
+@	3600	IN	NS	ns1.example.net.
+@	IN	3600	NS	ns2.example.net.
+@		MX	10	mail
+		MX	20	MAIL2.example.net.
+@		TXT	"v=spf1 include:_spf.example.net ~all"
+_dmarc		TXT	"v=DMARC1\; p=none; rua=mailto:dmarc@example.com"
+k1._domainkey	TXT	( "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GN"
+			  "ADCBiQKBgQC3QEJx" )
+a\.b		A	192.0.2.1
+www		CNAME	@
+$ORIGIN sub.example.com.
+host		A	192.0.2.2
+_sip._tcp	SRV	10 60 5060 sipserver
+`)
+
+	got := make([]string, 0, len(zone.Records))
+	for _, record := range zone.Records {
+		got = append(got, record.Name+" "+dns.TypeToString[record.Type])
+	}
+
+	for _, want := range []string{
+		"example.com. NS", "example.com. MX", "_dmarc.example.com. TXT", "k1._domainkey.example.com. TXT", `a\.b.example.com. A`,
+		"www.example.com. CNAME", "host.sub.example.com. A", "_sip._tcp.sub.example.com. SRV",
+	} {
+		if !slices.Contains(got, want) {
+			t.Errorf("records %q lack %q", got, want)
+		}
+	}
+
+	if len(zone.Records) != 11 {
+		t.Errorf("records = %d, want 11: %q", len(zone.Records), got)
+	}
+
+	for _, record := range zone.Records {
+		if record.Name == "k1._domainkey.example.com." && !strings.Contains(record.Value.Text, "QEJx") {
+			t.Errorf("the strings of the DKIM key were not joined: %s", record.Value.Text)
+		}
+	}
+}
+
+func TestReadsWindowsLineEndingsAndAByteOrderMark(t *testing.T) {
+	t.Parallel()
+
+	text := "\ufeff$ORIGIN example.com.\r\n@ SOA ns1 host (\r\n 1 3600 600 86400 300 )\r\nwww A 192.0.2.1\r\n@ TXT \"a\" ; note\r\n"
+
+	zone, err := zonefile.Parse([]byte(text), "example.com.zone", "example.com.")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	if len(zone.Records) != 2 || zone.SOA != 1 {
+		t.Errorf("records = %q, SOA = %d", names(zone), zone.SOA)
+	}
 }

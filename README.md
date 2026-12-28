@@ -122,7 +122,7 @@ writes a zone file from what the name servers answer for the names (and the top 
 | `--json` | Write JSON, see [docs/json.md](docs/json.md) |
 | `--quiet` | Leave out the lines that say what was asked. What was not checked and the last line stay |
 
-`zonewant completions bash|zsh|fish` prints a completion script and `zonewant man` the manual page.
+On a terminal, `check` shows how many questions are answered, once a second, on stderr. `zonewant completions bash|zsh|fish` prints a completion script and `zonewant man` the manual page.
 
 ### Pace
 

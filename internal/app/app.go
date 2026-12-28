@@ -191,6 +191,7 @@ func base(settings *options) (check.Base, error) {
 	client := &dnsio.Client{Timeout: settings.timeout}
 
 	return check.Base{
+		Progress: settings.progress,
 		Client:   client,
 		Resolver: &discover.Resolver{Client: client, Roots: roots, Family: family(settings)},
 		Servers:  servers,
@@ -247,12 +248,22 @@ func runCheck(ctx context.Context, arguments []string, streams Streams) int {
 		return usageError(streams, "check takes one zone file")
 	}
 
+	var wipe func()
+
+	settings.progress, wipe = progress(streams)
+	if settings.quiet {
+		settings.progress = nil
+	}
+
 	config, err := prepare(settings, positional[0], streams)
 	if err != nil {
 		return fail(streams, err)
 	}
 
 	result, err := check.Run(ctx, config)
+
+	wipe()
+
 	if err != nil {
 		return explain(streams, err)
 	}
@@ -287,6 +298,37 @@ func prepare(settings *options, path string, streams Streams) (*check.Config, er
 	}
 
 	return &check.Config{Base: config, Zone: zone, Rules: set}, nil
+}
+
+// progress returns a function that shows how far the questions are, on the
+// line of the terminal, or nil when stderr is not a terminal.
+func progress(streams Streams) (show func(done, total int), wipe func()) {
+	file, ok := streams.Stderr.(*os.File)
+	if !ok {
+		return nil, func() {}
+	}
+
+	if info, err := file.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return nil, func() {}
+	}
+
+	shown := false
+
+	show = func(done, total int) {
+		shown = true
+
+		_, err := fmt.Fprintf(file, "\r%d of %d questions answered", done, total)
+		discard(err)
+	}
+
+	wipe = func() {
+		if shown {
+			_, err := file.WriteString("\r\x1b[2K")
+			discard(err)
+		}
+	}
+
+	return show, wipe
 }
 
 func report(streams Streams, settings *options, result *check.Result) int {

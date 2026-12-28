@@ -21,6 +21,8 @@ const (
 	// MaxRecords is the largest number of records that is read.
 	MaxRecords = 100000
 	defaultTTL = 3600
+
+	byteOrderMark = "\xef\xbb\xbf"
 )
 
 // Errors that a caller can tell apart.
@@ -55,6 +57,8 @@ var originDirective = regexp.MustCompile(`(?m)^\$ORIGIN[ \t]+([^ \t;\r\n]+)`)
 // Origin returns the zone a file is for: the explicit one, otherwise the first
 // absolute $ORIGIN of the file, otherwise the file name without .zone or .db.
 func Origin(data []byte, file, explicit string) (string, error) {
+	data = bytes.TrimPrefix(data, []byte(byteOrderMark))
+
 	switch {
 	case explicit != "":
 		return finish(explicit)
@@ -92,6 +96,7 @@ func Parse(data []byte, file, origin string) (*Zone, error) {
 		return nil, fmt.Errorf("%w: %d bytes, the limit is %d", ErrTooLarge, len(data), MaxBytes)
 	}
 
+	data = bytes.TrimPrefix(data, []byte(byteOrderMark))
 	zone := &Zone{Origin: origin}
 	parser := dns.NewZoneParser(bytes.NewReader(data), origin, file)
 	parser.SetDefaultTTL(defaultTTL)
