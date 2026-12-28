@@ -44,6 +44,25 @@ func Safe(text string) string {
 	return out.String()
 }
 
+// SafeLines does Safe for each line of a text that has several, and keeps the
+// line breaks between them.
+func SafeLines(text string) string {
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	for index, line := range lines {
+		lines[index] = Safe(line)
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+// isPolicy tells whether a TXT value is a public policy, an SPF or a DMARC
+// record: it is no secret, and a difference in it has to be read in full.
+func isPolicy(inner string) bool {
+	lower := strings.ToLower(strings.TrimSpace(inner))
+
+	return strings.HasPrefix(lower, "v=spf1") || strings.HasPrefix(lower, "v=dmarc1")
+}
+
 // Value returns how one value is shown. A TXT value is cut after its first
 // characters and given a short id, so that two values that start alike can
 // still be told apart, unless the options ask for all of it.
@@ -65,7 +84,7 @@ func Short(shown check.Shown, options Options) (string, bool) {
 	}
 
 	inner := strings.TrimSuffix(strings.TrimPrefix(text, `"`), `"`)
-	if len(inner) <= shortLimit {
+	if len(inner) <= shortLimit || isPolicy(inner) {
 		return Safe(text), false
 	}
 

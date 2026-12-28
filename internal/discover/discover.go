@@ -14,6 +14,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/umpty/zonewant/internal/dnsio"
+	"github.com/umpty/zonewant/internal/dnsname"
 )
 
 const (
@@ -104,7 +105,7 @@ type outcome struct {
 
 // Delegation finds the servers that the parent of zone names for it.
 func (resolver *Resolver) Delegation(ctx context.Context, zone string) (Delegation, error) {
-	zone = dns.CanonicalName(zone)
+	zone = dnsname.Canon(zone)
 
 	found, err := resolver.walk(ctx, zone, dns.TypeNS, zone, 0)
 	if err != nil {
@@ -126,8 +127,8 @@ func (resolver *Resolver) fromAnswer(zone string, reply *dns.Msg) (Delegation, e
 	var hosts []Host
 
 	for _, rr := range reply.Answer {
-		if ns, ok := rr.(*dns.NS); ok && dns.CanonicalName(ns.Hdr.Name) == zone {
-			hosts = append(hosts, Host{Name: dns.CanonicalName(ns.Ns), Addrs: glue(reply, ns.Ns, resolver.Family)})
+		if ns, ok := rr.(*dns.NS); ok && dnsname.Canon(ns.Hdr.Name) == zone {
+			hosts = append(hosts, Host{Name: dnsname.Canon(ns.Ns), Addrs: glue(reply, ns.Ns, resolver.Family)})
 		}
 	}
 
@@ -166,7 +167,7 @@ func (resolver *Resolver) Fill(ctx context.Context, hosts []Host) ([]Host, error
 
 // Addrs returns the addresses of a host, asked from the root down.
 func (resolver *Resolver) Addrs(ctx context.Context, name string) ([]netip.Addr, error) {
-	return resolver.lookup(ctx, dns.CanonicalName(name), 0)
+	return resolver.lookup(ctx, dnsname.Canon(name), 0)
 }
 
 func (resolver *Resolver) lookup(ctx context.Context, name string, depth int) ([]netip.Addr, error) {
@@ -411,17 +412,17 @@ func referralOf(reply *dns.Msg, name, current string, family Family) *referral {
 
 	for _, rr := range reply.Ns {
 		ns, ok := rr.(*dns.NS)
-		if !ok || !deeper(dns.CanonicalName(ns.Hdr.Name), name, current) {
+		if !ok || !deeper(dnsname.Canon(ns.Hdr.Name), name, current) {
 			continue
 		}
 
-		cut := dns.CanonicalName(ns.Hdr.Name)
+		cut := dnsname.Canon(ns.Hdr.Name)
 		if found == nil {
 			found = &referral{parent: current, cut: cut}
 		}
 
 		if found.cut == cut {
-			found.hosts = append(found.hosts, Host{Name: dns.CanonicalName(ns.Ns), Addrs: glue(reply, ns.Ns, family)})
+			found.hosts = append(found.hosts, Host{Name: dnsname.Canon(ns.Ns), Addrs: glue(reply, ns.Ns, family)})
 		}
 	}
 
@@ -433,12 +434,12 @@ func deeper(cut, name, current string) bool {
 }
 
 func glue(reply *dns.Msg, host string, family Family) []netip.Addr {
-	host = dns.CanonicalName(host)
+	host = dnsname.Canon(host)
 
 	var addrs []netip.Addr
 
 	for _, rr := range reply.Extra {
-		if dns.CanonicalName(rr.Header().Name) != host {
+		if dnsname.Canon(rr.Header().Name) != host {
 			continue
 		}
 

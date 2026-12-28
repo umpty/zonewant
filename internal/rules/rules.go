@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/miekg/dns"
+
+	"github.com/umpty/zonewant/internal/dnsname"
 )
 
 const (
@@ -28,6 +30,7 @@ var (
 )
 
 type rule struct {
+	full  string
 	name  []string
 	kind  uint16
 	typed bool
@@ -42,7 +45,7 @@ type Set struct {
 
 // New returns an empty set for the zone origin.
 func New(origin string) *Set {
-	return &Set{origin: dns.CanonicalName(origin)}
+	return &Set{origin: dnsname.Canon(origin)}
 }
 
 // Add adds one rule. Without a type, a name and everything below it is left
@@ -88,12 +91,12 @@ func (set *Set) parse(fields []string) (rule, error) {
 		name += "." + set.origin
 	}
 
-	name = dns.CanonicalName(name)
+	name = dnsname.Canon(name)
 	if _, ok := dns.IsDomainName(name); !ok {
 		return rule{}, ErrLine
 	}
 
-	parsed := rule{name: dns.SplitDomainName(name)}
+	parsed := rule{full: name, name: dns.SplitDomainName(name)}
 
 	if len(fields) == typedFields {
 		kind, ok := dns.StringToType[strings.ToUpper(fields[1])]
@@ -140,7 +143,7 @@ func (set *Set) Read(reader io.Reader) error {
 
 // Ignored tells whether records of this name and type are left alone.
 func (set *Set) Ignored(name string, kind uint16) bool {
-	labels := dns.SplitDomainName(dns.CanonicalName(name))
+	labels := dns.SplitDomainName(dnsname.Canon(name))
 
 	for _, candidate := range set.ignore {
 		switch {
@@ -154,10 +157,26 @@ func (set *Set) Ignored(name string, kind uint16) bool {
 	return false
 }
 
+// Target is a name and a type that a rule asks to exist.
+type Target struct {
+	Name string
+	Type uint16
+}
+
+// Any lists the types that a rule asks to exist, in the order of the rules.
+func (set *Set) Any() []Target {
+	out := make([]Target, len(set.any))
+	for index, each := range set.any {
+		out[index] = Target{Name: each.full, Type: each.kind}
+	}
+
+	return out
+}
+
 // Exists tells whether only the existence of a record of this type at this
 // name is asked.
 func (set *Set) Exists(name string, kind uint16) bool {
-	labels := dns.SplitDomainName(dns.CanonicalName(name))
+	labels := dns.SplitDomainName(dnsname.Canon(name))
 
 	for _, candidate := range set.any {
 		if candidate.kind == kind && same(candidate.name, labels) {

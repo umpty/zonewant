@@ -27,16 +27,21 @@ func Run(ctx context.Context, config *Config) (*Result, error) {
 		return nil, err
 	}
 
-	var answers map[*Server]map[Question]*Answer
+	var (
+		answers   map[*Server]map[Question]*Answer
+		questions []Question
+	)
 
 	if !fleet.Intercepted {
-		answers = fleet.AskAll(ctx, Questions(config.Zone, config.Rules))
+		questions = Questions(config.Zone, config.Rules)
+		answers = fleet.AskAll(ctx, questions)
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("stopped: %w", err)
 		}
 	}
 
 	result := Compare(fleet, answers, config.Zone, config.Rules)
+	result.Questions = len(questions)
 	fleet.explainWildcards(ctx, result)
 
 	return result, nil

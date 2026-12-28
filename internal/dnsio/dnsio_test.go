@@ -149,3 +149,25 @@ func TestACutReplyThatTCPCannotCompleteIsAnError(t *testing.T) {
 		t.Errorf("Ask = %v, %v, want an error and no partial reply", reply, err)
 	}
 }
+
+func TestACutReplyOverTCPIsAnError(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, "example.test.", zoneText, dnstest.CutAlways)
+
+	reply, err := (&dnsio.Client{Timeout: time.Second}).Ask(t.Context(), server.Addr, "www.example.test.", dns.TypeA, false)
+	if err == nil || reply != nil {
+		t.Errorf("Ask = %v, %v, want an error", reply, err)
+	}
+}
+
+func TestReplyNamesAreComparedOnTheWire(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, "example.test.", zoneText+"my\\032printer TXT \"x\"\n", dnstest.Normal)
+
+	reply, err := (&dnsio.Client{Timeout: time.Second}).Ask(t.Context(), server.Addr, "my\\032printer.example.test.", dns.TypeTXT, false)
+	if err != nil || len(reply.Answer) != 1 {
+		t.Errorf("Ask = %v, %v", reply, err)
+	}
+}

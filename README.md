@@ -40,10 +40,11 @@ www  A    missing 192.0.2.11 on ns3.example.test (1 of 3 servers)
 note: the serial of the zone differs: ns1.example.test 2026122801, ns2.example.test 2026122801, ns3.example.test 2026122701
 25 of 27 records as they should be, 2 differ. 3 name servers answered.
 Not compared: the TTL of every record.
+Not asked: names that are not in the file; at a name of the file, any type but A, AAAA, CNAME, MX, TXT, SRV, CAA, SSHFP, NAPTR, HTTPS, SVCB, TLSA, DNAME, PTR, LOC, URI and what the file holds; at a delegation, any type but NS and DS.
 Records that are not in the file can only be found by name.
 ```
 
-The zone is the name in the file: its `$ORIGIN`, or else the file name without `.zone`. `--origin` says it, and `-` reads the file from standard input.
+The zone is the owner of the SOA record in the file, or else its `$ORIGIN`, or else the file name without `.zone`. `--origin` says it, and `-` reads the file from standard input.
 
 ### Exit codes
 
@@ -64,7 +65,7 @@ not checked: 127.0.0.1:53: cannot be reached: read: connection refused
 0 of 24 records as they should be, 24 not checked. 2 name servers answered.
 ```
 
-A name server that does not answer, answers `SERVFAIL`, or answers as a cache makes the whole answer "not checked" (exit code 3), also with `--quiet`. A cache is a reply without the authority bit, or with recursion available: it may be old. When all of the servers asked are like that, or when a question to an address that has no name server (192.0.2.53, reserved for documentation) is answered, the network is answering in the place of the name servers, and the output is only:
+A name server that does not answer, answers `SERVFAIL`, or answers as a cache makes the whole answer "not checked" (exit code 3), also with `--quiet`. A cut reply that TCP cannot complete is not used either. A cache is a reply without the authority bit, or with recursion available: it may be old. When all of the servers asked are like that, or when a question to an address that has no name server (192.0.2.53, reserved for documentation) is answered, the network is answering in the place of the name servers, and the output is only:
 
 ```
 No verdict: this network answers DNS questions in the place of name servers: a question to 192.0.2.53, which has no name server, was answered.
@@ -74,13 +75,20 @@ Run it from a network that lets port 53 through, or from a server. The question 
 
 ### What is compared
 
+The tool keeps one list of what it asks, and "as they should be" is only said about that list. The output has a `Not asked:` line (and `not_asked` in JSON) that names the rest.
+
 | | |
 |---|---|
-| Names | The names in the file, and nothing below them. A record under a name that is not in the file is not found, and the last line of the output says so |
-| Types | The types in the file, and A, AAAA, CNAME, MX, TXT, CAA and HTTPS at the same name, so that an extra record shows up. SRV and TLSA below a name that starts with an underscore |
-| Not a difference | Order, case of names, how an IPv6 address is written, how a TXT value is split into strings, the order of SVCB parameters, TTL |
-| Left out | SOA, DNSSEC records (RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDS, CDNSKEY and a DS at the top), records below a delegation (glue), and the types that the rules leave out. The output counts them |
-| The servers | The ones the parent zone names and the ones the zone names, each address, over UDP and then TCP, with recursion off. A name server that is named by only one of them is a difference |
+| Servers | Every address of every name server: the ones the parent zone gives as glue and the ones the zone itself gives for the same name servers, together. A name server that has other addresses at the parent than in the zone is a finding. The names come from the parent zone and from the zone |
+| Names | The names in the file, and nothing below them. A record under a name that is not in the file is not found |
+| Types | At every name of the file: A, AAAA, CNAME, MX, TXT, SRV, CAA, SSHFP, NAPTR, HTTPS, SVCB, TLSA, DNAME, PTR, LOC and URI, and what the file holds. NS at the top of the zone. NS and DS at every delegation, and nothing else there. Other types are not asked |
+| Not a difference | Order, case and spelling of names (`\032` or a space, `\119` or `w`), how an IPv6 address is written, how a TXT value is split into strings, the order of SVCB parameters, TTL |
+| Left out | SOA, DNSSEC records (RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDS, CDNSKEY and a DS at the top), records below a delegation (glue), and what the rules leave out. The output counts them |
+| The parent | When the servers of the zone also hold the parent zone, what the parent says cannot be seen. The output says so, and `parent_seen` is false. It is never guessed |
+
+A file that lists no NS record at the top still gets the name servers asked: the NS records that the servers have are extra, unless a rule leaves them out (`--ignore '@ NS'`).
+
+Before a large run it says how many questions are coming and how long that takes at the pace: `--rate` changes the pace, and `--max-time` (30 minutes) stops the whole run, with nothing compared.
 
 ### Rules
 
@@ -95,7 +103,7 @@ One rule per line:
 |---|---|
 | `NAME` | Leave out this name and everything below it. `*` matches one label |
 | `NAME TYPE` | Leave out this type at this name only |
-| `any NAME TYPE` | The type must exist at the name, with any value. For ALIAS, ANAME and proxied records, where the servers give addresses that change |
+| `any NAME TYPE` | The type must exist at the name, with any value. It is a wanted record of its own, also when the file holds nothing of that type there. For ALIAS, ANAME and proxied records, where the servers give addresses that change. A line with ALIAS or ANAME in the file itself is not a zone file line: remove it and use the rule |
 
 `@` is the top of the zone. A name without a final dot is relative to it. Text after `;` or `#` is ignored in a file. A rule for the whole zone is refused.
 
@@ -105,7 +113,7 @@ One rule per line:
 zonewant import example.test www mail _dmarc > example.test.zone
 ```
 
-writes a zone file from what the name servers answer for the names (and the top of the zone, and the name servers in the zone), and `zonewant check` on it finds no difference. A record that the servers disagree on is left out and named on stderr, with exit code 1. `import` writes TXT values in full, so keep the file private. `--names-file` reads the names from a file.
+writes a zone file from what the name servers answer for the names (and the top of the zone, and the name servers in the zone), and `zonewant check` on it finds no difference. It asks every type that `check` asks, and says so on stderr. At a delegation it asks NS and DS and writes the glue that the parent gives, and leaves the names below it alone. A record that the servers disagree on is left out and named on stderr, with exit code 1. `import` writes TXT values in full, so keep the file private. `--names-file` reads the names from a file.
 
 ### Options
 
@@ -115,10 +123,11 @@ writes a zone file from what the name servers answer for the names (and the top 
 |---|---|
 | `--server ADDRESS` | Ask this server and look up nothing. Can be repeated. The output says that the name servers of the zone were not looked up |
 | `--root ADDRESS` | Start looking up from this server instead of the root servers |
+| `--max-time DURATION` | Time for the whole run, 30m unless told otherwise, 0 for no limit |
 | `--rate N` | Questions a second for one name server. 100 unless told otherwise, 0 for no limit |
 | `--timeout DURATION` | Time to wait for one reply, 2s unless told otherwise |
 | `--only-ipv4`, `--only-ipv6` | Use one family of addresses. A name server with no address of that family is not asked, and is named |
-| `--show-txt` | Show TXT values in full. Otherwise they are cut after their first characters, with a short id, because they hold tokens |
+| `--show-txt` | Show TXT values in full. Otherwise they are cut after their first characters, with a short id, because they hold tokens. SPF and DMARC records are public policy and are always shown whole |
 | `--json` | Write JSON, see [docs/json.md](docs/json.md) |
 | `--quiet` | Leave out the lines that say what was asked. What was not checked and the last line stay |
 
@@ -126,15 +135,14 @@ On a terminal, `check` shows how many questions are answered, once a second, on 
 
 ### Pace
 
-A name server that rate limits identical answers cuts or drops the answers to a fast run of "no data" questions, so one server gets 100 questions a second. On a lab of two NSD servers with 500 names (7,000 questions in all):
+A name server that rate limits identical answers cuts or drops the answers to a fast run of "no data" questions, so one server gets 100 questions a second. Every name of the file costs 16 questions, and the output says before a large run how many questions are coming. On a lab of two NSD servers with 500 names (8,000 questions to each):
 
 | | Time | Memory |
 |---|---|---|
-| default, 100 a second per server | 35 s | 15 MB |
-| `--rate 0` | 12 s, with the default rate limiting of NSD 4.12 | 16 MB |
-| `--rate 0`, rate limiting of NSD off | 0.2 s | 16 MB |
+| default, 100 a second per server | 81 s | 19 MB |
+| `--rate 0` | 44 s, with the default rate limiting of NSD 4.12 | 20 MB |
 
-Median of three runs in a container on an Apple M4 Max, with other work on the machine. Reading a file of 10,000 records takes 80 ms.
+Median of two runs in a container on an Apple M4 Max, with other work on the machine. Reading a file of 10,000 records takes 80 ms.
 
 ## What it cannot see
 

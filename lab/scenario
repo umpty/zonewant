@@ -86,6 +86,29 @@ served fine.test 2026122801 good | grep -v "ns3" > fine.zone
 served split.test 2026122801 good | grep -v "ns3" > split.zone
 served split.test 2026122801 one | grep -v "ns3" > split-one.zone
 
+cat > glue.zone <<ZONE
+\$ORIGIN glue.test.
+\$TTL 300
+@ SOA ns1 hostmaster 1 3600 600 86400 300
+@ NS ns1
+ns1 A 127.0.0.10
+www A 192.0.2.1
+ZONE
+sed 's/192.0.2.1$/192.0.2.66/' glue.zone > glue-old.zone
+
+cat > deleg.zone <<ZONE
+\$ORIGIN deleg.test.
+\$TTL 300
+@ SOA ns1 hostmaster 1 3600 600 86400 300
+@ NS ns1
+ns1 A 127.0.0.4
+www A 192.0.2.1
+sub NS ns.sub
+sub DS 12345 13 2 49FD46E6C4B45C55D4AC3E3C9A5D3C7F4E3BD1B8D34B3B7A3E3F4A5B6C7D8E9F
+ns.sub A 192.0.2.99
+www SSHFP 1 1 123456789ABCDEF67890123456789ABCDEF67890
+ZONE
+
 cat > root.zone <<ZONE
 \$TTL 300
 . SOA a.root. hostmaster 1 3600 600 86400 300
@@ -111,6 +134,10 @@ fine NS ns1.fine.test.
 fine NS ns2.fine.test.
 ns1.fine A 127.0.0.4
 ns2.fine A 127.0.0.5
+glue NS ns1.glue.test.
+ns1.glue A 127.0.0.4
+deleg NS ns1.deleg.test.
+ns1.deleg A 127.0.0.4
 split NS ns1.split.test.
 split NS ns2.split.test.
 ns1.split A 127.0.0.4
@@ -133,7 +160,8 @@ nsd_instance() {
 
 nsd_instance root 127.0.0.2 . root.zone
 nsd_instance tld 127.0.0.3 test test.zone
-nsd_instance one 127.0.0.4 example.test good.zone fine.test fine.zone split.test split.zone
+nsd_instance one 127.0.0.4 example.test good.zone fine.test fine.zone split.test split.zone glue.test glue.zone deleg.test deleg.zone
+nsd_instance glued 127.0.0.10 glue.test glue-old.zone
 nsd_instance stale 127.0.0.6 example.test stale.zone
 nsd_instance other 127.0.0.9 other.test good.zone
 
@@ -256,6 +284,21 @@ contains stdout "note: the serial of the zone differs"
 expect "the parent and the zone list other name servers" 1 check split.test.zone --root 127.0.0.2
 contains stdout "found 2 name servers: ns1.split.test, ns2.split.test"
 contains stdout "ns2.split.test names ns1.split.test, but the parent zone test names ns1.split.test, ns2.split.test"
+
+printf '@ NS ns1\nns1 A 127.0.0.10\nwww A 192.0.2.1\n' > glue.test.zone
+expect "the parent's glue says another address than the zone" 1 check glue.test.zone --root 127.0.0.2
+contains stdout "the parent gives 127.0.0.4 for it, the zone gives 127.0.0.10"
+contains stdout "have 192.0.2.66   want 192.0.2.1 on ns1.glue.test 127.0.0.10 (1 of 2 servers)"
+contains stdout "found 1 name server at 2 addresses"
+
+expect "import of a delegation" 0 import deleg.test www sub --root 127.0.0.2
+cp /tmp/out/stdout deleg-imported.zone
+contains stdout "sub.deleg.test."
+contains stdout "DS"
+contains stdout "ns.sub.deleg.test.	300	IN	A	192.0.2.99"
+contains stdout "SSHFP"
+lacks stderr "no usable reply"
+if named-checkzone deleg.test deleg-imported.zone > /tmp/out/named 2>&1; then pass "BIND loads the imported delegation"; else fail "BIND refuses the imported delegation"; cat /tmp/out/named; fi
 
 expect "json" 1 check example.test.zone --root 127.0.0.2 --json
 if ! jq -e '.result == "different" and (.servers | length) == 3 and (.findings | length) == 3 and (.records.differing >= 1)' /tmp/out/stdout > /dev/null; then

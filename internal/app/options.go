@@ -22,6 +22,8 @@ const (
 	maxTimeout     = time.Minute
 	defaultPort    = 53
 	defaultRate    = 100
+	defaultMaxTime = 30 * time.Minute
+	maxMaxTime     = 24 * time.Hour
 	maxRate        = 100000
 )
 
@@ -54,7 +56,9 @@ type options struct {
 	onlyIPv4   bool
 	onlyIPv6   bool
 	rate       int
+	maxTime    time.Duration
 	progress   func(done, total int)
+	announce   func(questions, servers int)
 }
 
 type definition struct {
@@ -100,6 +104,9 @@ func definitions() []definition {
 		{"rate", "N", "questions a second for one name server, 0 for no limit (default 100)", bothCommands, func(o *options, flags *flag.FlagSet, name, help string) {
 			flags.IntVar(&o.rate, name, defaultRate, help)
 		}},
+		{"max-time", "DURATION", "time for the whole run, 30m unless told otherwise, 0 for no limit", bothCommands, func(o *options, flags *flag.FlagSet, name, help string) {
+			flags.DurationVar(&o.maxTime, name, defaultMaxTime, help)
+		}},
 		{"only-ipv4", "", "use IPv4 addresses only", bothCommands, toggle(func(o *options) *bool { return &o.onlyIPv4 })},
 		{"only-ipv6", "", "use IPv6 addresses only", bothCommands, toggle(func(o *options) *bool { return &o.onlyIPv6 })},
 	}
@@ -124,7 +131,7 @@ func newFlags(command string, settings *options) *flag.FlagSet {
 
 // parse reads the options and the positional arguments of a command.
 func parse(command string, arguments []string) (*options, []string, error) {
-	settings := &options{timeout: defaultTimeout, rate: defaultRate}
+	settings := &options{timeout: defaultTimeout, rate: defaultRate, maxTime: defaultMaxTime}
 
 	positional, err := parseArguments(newFlags(command, settings), arguments)
 	if err != nil {
@@ -168,6 +175,10 @@ func parseArguments(flags *flag.FlagSet, arguments []string) ([]string, error) {
 func (settings *options) check() error {
 	if settings.timeout < minTimeout || settings.timeout > maxTimeout {
 		return fmt.Errorf("%w: --timeout %s is not between %s and %s", errUsage, settings.timeout, minTimeout, maxTimeout)
+	}
+
+	if settings.maxTime < 0 || settings.maxTime > maxMaxTime {
+		return fmt.Errorf("%w: --max-time %s is not between 0 and %s", errUsage, settings.maxTime, maxMaxTime)
 	}
 
 	if settings.rate < 0 || settings.rate > maxRate {

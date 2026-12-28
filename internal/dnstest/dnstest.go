@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
+
+	"github.com/umpty/zonewant/internal/dnsname"
 )
 
 // Behavior tells how a server answers.
@@ -40,6 +42,7 @@ const (
 	Mismatch
 	NoEDNS
 	CutWithoutTCP
+	CutAlways
 )
 
 // Server is a name server for one or more zones.
@@ -51,6 +54,7 @@ type Server struct {
 	behavior  Behavior
 	questions atomic.Int64
 	mutex     sync.Mutex
+	zones     sync.RWMutex
 	asked     []string
 	servers   []*dns.Server
 }
@@ -96,25 +100,25 @@ func Start(tb testing.TB, origin, text string, behavior Behavior) *Server {
 	return server
 }
 
-// listen opens a UDP and a TCP socket on the same free port. A port that the
-// system keeps back for TCP, as Windows does for some ranges, is skipped.
+// listen opens a UDP and a TCP socket on the same free port. The system picks
+// the TCP port, and a port that is taken for UDP is skipped.
 func listen(tb testing.TB) (net.PacketConn, net.Listener) {
 	tb.Helper()
 
 	var config net.ListenConfig
 
 	for range attempts {
-		packet, err := config.ListenPacket(tb.Context(), "udp4", "127.0.0.1:0")
+		stream, err := config.Listen(tb.Context(), "tcp4", "127.0.0.1:0")
 		if err != nil {
-			tb.Fatalf("listen: %v", err)
+			tb.Fatalf("listen tcp: %v", err)
 		}
 
-		stream, err := config.Listen(tb.Context(), "tcp4", packet.LocalAddr().String())
+		packet, err := config.ListenPacket(tb.Context(), "udp4", stream.Addr().String())
 		if err == nil {
 			return packet, stream
 		}
 
-		discard(packet.Close())
+		discard(stream.Close())
 	}
 
 	tb.Fatalf("no port is free for both UDP and TCP")
@@ -126,14 +130,18 @@ func listen(tb testing.TB) (net.PacketConn, net.Listener) {
 func (server *Server) Add(tb testing.TB, origin, text string) {
 	tb.Helper()
 
-	origin = dns.CanonicalName(origin)
+	origin = dnsname.Canon(origin)
+
+	server.zones.Lock()
+	defer server.zones.Unlock()
+
 	server.origins = append(server.origins, origin)
 
 	parser := dns.NewZoneParser(strings.NewReader(text), origin, "test")
 	parser.SetDefaultTTL(defaultTTL)
 
 	for rr, ok := parser.Next(); ok; rr, ok = parser.Next() {
-		name := dns.CanonicalName(rr.Header().Name)
+		name := dnsname.Canon(rr.Header().Name)
 		server.data[name] = append(server.data[name], rr)
 	}
 
@@ -169,13 +177,17 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 	}
 
 	question := request.Question[0]
-	name := dns.CanonicalName(question.Name)
+	name := dnsname.Canon(question.Name)
 
 	server.mutex.Lock()
 	server.asked = append(server.asked, name+" "+dns.TypeToString[question.Qtype])
 	server.mutex.Unlock()
 
-	if !server.respond(request, reply, name, question.Qtype) {
+	server.zones.RLock()
+	sent := server.respond(request, reply, name, question.Qtype)
+	server.zones.RUnlock()
+
+	if !sent {
 		return
 	}
 
@@ -199,10 +211,16 @@ func (server *Server) disguise(reply *dns.Msg, from net.Addr) {
 		reply.RecursionAvailable = true
 	}
 
-	_, udp := from.(*net.UDPAddr)
-	if udp && (server.behavior == TruncateUDP || server.behavior == CutWithoutTCP) && len(reply.Answer) > 0 {
+	if server.cuts(from) && len(reply.Answer) > 0 {
 		reply.Answer, reply.Truncated = nil, true
 	}
+}
+
+// cuts tells whether a reply to this asker is cut.
+func (server *Server) cuts(from net.Addr) bool {
+	_, udp := from.(*net.UDPAddr)
+
+	return server.behavior == CutAlways || udp && (server.behavior == TruncateUDP || server.behavior == CutWithoutTCP)
 }
 
 // respond fills the reply as the behavior says, and tells whether to send it.
@@ -228,7 +246,7 @@ func (server *Server) respond(request, reply *dns.Msg, name string, kind uint16)
 		reply.Rcode = dns.RcodeRefused
 	case Fail:
 		reply.Rcode = dns.RcodeServerFailure
-	case Normal, Cache, TruncateUDP, CutWithoutTCP, Resolver, Mismatch:
+	case Normal, Cache, TruncateUDP, CutWithoutTCP, CutAlways, Resolver, Mismatch:
 		server.answer(reply, name, kind)
 	}
 
@@ -371,7 +389,7 @@ func (server *Server) refer(reply *dns.Msg, cut string) {
 
 		reply.Ns = append(reply.Ns, rr)
 
-		for _, glue := range server.data[dns.CanonicalName(ns.Ns)] {
+		for _, glue := range server.data[dnsname.Canon(ns.Ns)] {
 			if kind := glue.Header().Rrtype; kind == dns.TypeA || kind == dns.TypeAAAA {
 				reply.Extra = append(reply.Extra, glue)
 			}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/umpty/zonewant/internal/dnsname"
 	"github.com/umpty/zonewant/internal/rdata"
 )
 
@@ -21,6 +22,7 @@ const (
 	// MaxRecords is the largest number of records that is read.
 	MaxRecords = 100000
 	defaultTTL = 3600
+	soaSearch  = 1000
 
 	byteOrderMark = "\xef\xbb\xbf"
 )
@@ -54,14 +56,17 @@ type Zone struct {
 
 var originDirective = regexp.MustCompile(`(?m)^\$ORIGIN[ \t]+([^ \t;\r\n]+)`)
 
-// Origin returns the zone a file is for: the explicit one, otherwise the first
-// absolute $ORIGIN of the file, otherwise the file name without .zone or .db.
+// Origin returns the zone a file is for: the explicit one, otherwise the owner
+// of the SOA record, otherwise the first absolute $ORIGIN of the file,
+// otherwise the file name without .zone or .db.
 func Origin(data []byte, file, explicit string) (string, error) {
 	data = bytes.TrimPrefix(data, []byte(byteOrderMark))
 
 	switch {
 	case explicit != "":
 		return finish(explicit)
+	case soaOwner(data, file) != "":
+		return finish(soaOwner(data, file))
 	case originDirective.Match(data):
 		name := string(originDirective.FindSubmatch(data)[1])
 		if dns.IsFqdn(name) {
@@ -81,8 +86,35 @@ func Origin(data []byte, file, explicit string) (string, error) {
 	return finish(base)
 }
 
+// soaOwner returns the owner of the first SOA record, or nothing.
+func soaOwner(data []byte, file string) string {
+	start := "."
+
+	if originDirective.Match(data) {
+		if name := string(originDirective.FindSubmatch(data)[1]); dns.IsFqdn(name) {
+			start = name
+		}
+	}
+
+	parser := dns.NewZoneParser(bytes.NewReader(data), start, file)
+	parser.SetDefaultTTL(defaultTTL)
+
+	for range soaSearch {
+		rr, ok := parser.Next()
+		if !ok {
+			return ""
+		}
+
+		if rr.Header().Rrtype == dns.TypeSOA && rr.Header().Name != "." {
+			return rr.Header().Name
+		}
+	}
+
+	return ""
+}
+
 func finish(name string) (string, error) {
-	name = dns.CanonicalName(name)
+	name = dnsname.Canon(name)
 	if _, ok := dns.IsDomainName(name); !ok || name == "." {
 		return "", fmt.Errorf("%w: %q is not a zone name", ErrNoOrigin, name)
 	}
@@ -134,7 +166,7 @@ func readError(err error) error {
 
 func (zone *Zone) add(rr dns.RR, seen map[string]bool) error {
 	header := rr.Header()
-	name := dns.CanonicalName(header.Name)
+	name := dnsname.Canon(header.Name)
 
 	if header.Class != dns.ClassINET {
 		return fmt.Errorf("%w: %s", ErrClass, name)
@@ -179,7 +211,7 @@ func (zone *Zone) add(rr dns.RR, seen map[string]bool) error {
 }
 
 func (zone *Zone) warnTarget(name string, kind uint16, rr dns.RR) {
-	target := dns.CanonicalName(targetOf(rr))
+	target := dnsname.Canon(targetOf(rr))
 	if target != "." && strings.HasSuffix(strings.TrimSuffix(target, zone.Origin), "."+zone.Origin) {
 		zone.Warnings = append(zone.Warnings, fmt.Sprintf(
 			"%s %s: the target %s has the name of the zone twice, a final dot is probably missing",

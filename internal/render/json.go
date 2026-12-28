@@ -41,6 +41,7 @@ type jsonRecords struct {
 	AsWanted  int `json:"as_wanted"`
 	Differing int `json:"differing"`
 	NotKnown  int `json:"not_checked"`
+	OnReached int `json:"as_wanted_on_servers_reached"`
 }
 
 type jsonSkipped struct {
@@ -58,6 +59,9 @@ type jsonResult struct {
 	Servers     []jsonServer  `json:"servers"`
 	Findings    []jsonFinding `json:"findings"`
 	Records     jsonRecords   `json:"records"`
+	NotAsked    []string      `json:"not_asked"`
+	ParentSeen  bool          `json:"parent_seen"`
+	Questions   int           `json:"questions_per_server"`
 	NotChecked  []string      `json:"not_checked"`
 	Warnings    []string      `json:"warnings"`
 	Notes       []string      `json:"notes"`
@@ -74,7 +78,10 @@ func JSON(output io.Writer, result *check.Result, options Options) error {
 		Intercepted: Safe(result.Fleet.InterceptedBy),
 		Servers:     []jsonServer{},
 		Findings:    []jsonFinding{},
-		Records:     jsonRecords{Wanted: result.Wanted, AsWanted: result.AsWanted, Differing: result.Differing, NotKnown: result.Unknown},
+		Records:     jsonRecords{Wanted: result.Wanted, AsWanted: result.AsWanted, Differing: result.Differing, NotKnown: result.Unknown, OnReached: result.OnReached},
+		NotAsked:    safeAll(result.NotAsked),
+		ParentSeen:  result.Fleet.Delegation.Known,
+		Questions:   result.Questions,
 		NotChecked:  safeAll(result.Gaps),
 		Warnings:    safeAll(result.Warnings),
 		Notes:       safeAll(result.Notes),

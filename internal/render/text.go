@@ -123,6 +123,8 @@ func describe(finding *check.Finding, result *check.Result, options Options) str
 		text = "have " + values(finding.Extra, options) + "   want " + values(finding.Missing, options)
 	case check.Delegation:
 		return Safe(strings.Join(finding.Servers, ", ")) + " names " + values(finding.Extra, options) + ", but " + Safe(finding.Detail)
+	case check.Glue:
+		return Safe(finding.Detail)
 	case check.NotServing:
 		return Safe(strings.Join(finding.Servers, ", ")) + " " + Safe(finding.Detail)
 	}
@@ -159,10 +161,18 @@ func summary(line func(string, ...any), result *check.Result, options Options) {
 		}
 
 		line("%s. %s answered.", counts, nameServers(result.Fleet.Live()))
+
+		if result.OnReached > result.AsWanted {
+			line("%d of %d records as they should be on the name servers that answered.", result.OnReached, result.Wanted)
+		}
 	}
 
 	if skipped := notCompared(result); skipped != "" {
 		line("Not compared: %s.", skipped)
+	}
+
+	if len(result.NotAsked) > 0 {
+		line("Not asked: %s.", Safe(strings.Join(result.NotAsked, "; ")))
 	}
 
 	line("%s", extrasLine)
