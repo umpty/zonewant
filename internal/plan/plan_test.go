@@ -52,3 +52,15 @@ func TestFitsIsExactAtTheLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestASilentTypeCostsAFixedTime(t *testing.T) {
+	t.Parallel()
+
+	if got := plan.SilentType(2*time.Second, 4, 3, 2); got != 10*time.Second+500*time.Millisecond {
+		t.Errorf("SilentType = %v, want 42s: seven questions of six seconds, four at a time", got)
+	}
+
+	if got := plan.SilentType(time.Second, 0, 3, 2); got != 0 {
+		t.Errorf("SilentType = %v", got)
+	}
+}

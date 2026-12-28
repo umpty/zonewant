@@ -24,6 +24,9 @@ type Result struct {
 	Disagree []string
 	// Gaps names the questions that got no usable reply.
 	Gaps []string
+	// NoGlue names the name servers inside a delegation that no address is
+	// known for: the file cannot be loaded without it.
+	NoGlue []string
 	// Wildcards names records that are the answer of a wildcard.
 	Wildcards []string
 }
@@ -121,6 +124,95 @@ func below(name string, delegated []string) bool {
 	return slices.ContainsFunc(delegated, func(cut string) bool { return name != cut && dns.IsSubDomain(cut, name) })
 }
 
+// inside returns the name servers of a delegation that lie in the delegated
+// zone itself: their addresses cannot be found anywhere else.
+func inside(cut string, items []check.Item) []string {
+	var targets []string
+
+	for _, item := range items {
+		if ns, ok := item.RR.(*dns.NS); ok && dns.IsSubDomain(cut, dnsname.Canon(ns.Ns)) {
+			targets = append(targets, dnsname.Canon(ns.Ns))
+		}
+	}
+
+	slices.Sort(targets)
+
+	return targets
+}
+
+// GlueQuestions lists the addresses to ask for: those of name servers inside a
+// delegation that the referral or the answer gave no address for.
+func GlueQuestions(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*check.Answer, delegated []string) []check.Question {
+	var questions []check.Question
+
+	for _, cut := range delegated {
+		for _, server := range fleet.Live() {
+			answer := answers[server][check.Question{Name: cut, Type: dns.TypeNS}]
+			if answer == nil {
+				continue
+			}
+
+			items := make([]check.Item, 0, len(answer.Items))
+			for _, item := range answer.Items {
+				items = append(items, item)
+			}
+
+			for _, target := range inside(cut, items) {
+				if !hasGlue(answer.Glue, target) {
+					questions = append(questions,
+						check.Question{Name: target, Type: dns.TypeA}, check.Question{Name: target, Type: dns.TypeAAAA})
+				}
+			}
+		}
+	}
+
+	slices.SortFunc(questions, func(a, b check.Question) int {
+		if byName := strings.Compare(a.Name, b.Name); byName != 0 {
+			return byName
+		}
+
+		return int(a.Type) - int(b.Type)
+	})
+
+	return slices.Compact(questions)
+}
+
+func hasGlue(glue map[string]check.Item, target string) bool {
+	for _, item := range glue {
+		if dnsname.Canon(item.RR.Header().Name) == target {
+			return true
+		}
+	}
+
+	return false
+}
+
+// addresses adds the addresses of the name servers inside a delegation that
+// the glue lacks, from the answers for their names, and names the ones that no
+// address is known for.
+func (result *Result) addresses(live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, question check.Question, items []check.Item, glue []line) []line {
+	for _, target := range inside(question.Name, items) {
+		if slices.ContainsFunc(glue, func(each line) bool { return each.name == target }) {
+			continue
+		}
+
+		found := false
+
+		for _, kind := range []uint16{dns.TypeA, dns.TypeAAAA} {
+			if got, state := agree(live, answers, check.Question{Name: target, Type: kind}); state == stateSame && len(got) > 0 {
+				glue = append(glue, linesOf(got)...)
+				found = true
+			}
+		}
+
+		if !found {
+			result.NoGlue = append(result.NoGlue, strings.TrimSuffix(target, "."))
+		}
+	}
+
+	return glue
+}
+
 // Followups names the name servers of the zone that are inside the zone and
 // not yet among the names: a zone file needs their addresses.
 func Followups(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*check.Answer, names []string) []string {
@@ -186,6 +278,10 @@ func (result *Result) keep(fleet *check.Fleet, live []*check.Server, answers map
 	glue, same := glueLines(live, answers, question)
 	if !same {
 		result.Disagree = append(result.Disagree, "glue of "+label(question, fleet.Origin))
+	}
+
+	if question.Type == dns.TypeNS && question.Name != fleet.Origin && same {
+		glue = result.addresses(live, answers, question, items, glue)
 	}
 
 	if wildcard(fleet, live, answers, question, items) {

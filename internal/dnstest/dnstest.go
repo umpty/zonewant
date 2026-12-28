@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 
@@ -57,6 +58,9 @@ type Server struct {
 	mutex     sync.Mutex
 	zones     sync.RWMutex
 	rejected  map[uint16]int
+	once      map[string]int
+	delay     time.Duration
+	bare      bool
 	asked     []string
 	servers   []*dns.Server
 }
@@ -185,6 +189,12 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 	server.asked = append(server.asked, name+" "+dns.TypeToString[question.Qtype])
 	server.mutex.Unlock()
 
+	server.mutex.Lock()
+	wait := server.delay
+	server.mutex.Unlock()
+
+	time.Sleep(wait)
+
 	server.zones.RLock()
 	sent := server.respond(request, reply, name, question.Qtype)
 	server.zones.RUnlock()
@@ -225,6 +235,54 @@ func (server *Server) cuts(from net.Addr) bool {
 	return server.behavior == CutAlways || udp && (server.behavior == TruncateUDP || server.behavior == CutWithoutTCP)
 }
 
+// Silent as a response code makes the server not answer at all.
+const Silent = -1
+
+// NoAuthority as a response code makes the server answer without the
+// authority bit and with recursion available, as a cache does.
+const NoAuthority = -2
+
+// FailOnce makes the server answer the next question for this name and type
+// with the response code, and the ones after it as usual.
+func (server *Server) FailOnce(name string, kind uint16, rcode int) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	if server.once == nil {
+		server.once = map[string]int{}
+	}
+
+	server.once[dnsname.Canon(name)+" "+dns.TypeToString[kind]] = rcode
+}
+
+func (server *Server) takeOnce(name string, kind uint16) (int, bool) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	key := name + " " + dns.TypeToString[kind]
+	rcode, ok := server.once[key]
+	delete(server.once, key)
+
+	return rcode, ok
+}
+
+// Delay makes the server wait before it answers, as a far server does.
+func (server *Server) Delay(wait time.Duration) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	server.delay = wait
+}
+
+// WithoutAdditional makes the server leave the addresses of name servers out
+// of its answers for NS.
+func (server *Server) WithoutAdditional() {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	server.bare = true
+}
+
 // Reject makes the server answer the types with the response code, as a
 // provider does that refuses unusual types.
 func (server *Server) Reject(rcode int, kinds ...uint16) {
@@ -240,12 +298,22 @@ func (server *Server) Reject(rcode int, kinds ...uint16) {
 	}
 }
 
+// refusal tells how the server answers this question when it is told to fail.
+func (server *Server) refusal(name string, kind uint16) (int, bool) {
+	if rcode, ok := server.rejected[kind]; ok {
+		return rcode, true
+	}
+
+	return server.takeOnce(name, kind)
+}
+
 // respond fills the reply as the behavior says, and tells whether to send it.
 func (server *Server) respond(request, reply *dns.Msg, name string, kind uint16) bool {
-	if rcode, ok := server.rejected[kind]; ok {
-		reply.Rcode = rcode
+	if rcode, ok := server.refusal(name, kind); ok {
+		reply.Rcode = max(rcode, 0)
+		reply.RecursionAvailable = rcode == NoAuthority
 
-		return true
+		return rcode != Silent
 	}
 
 	switch server.behavior {
@@ -274,6 +342,30 @@ func (server *Server) respond(request, reply *dns.Msg, name string, kind uint16)
 	}
 
 	return true
+}
+
+func (server *Server) isBare() bool {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	return server.bare
+}
+
+// addresses puts the addresses of the name servers of the answer in the
+// additional section, as a real server does.
+func (server *Server) addresses(reply *dns.Msg) {
+	for _, rr := range reply.Answer {
+		ns, ok := rr.(*dns.NS)
+		if !ok {
+			continue
+		}
+
+		for _, glue := range server.data[dnsname.Canon(ns.Ns)] {
+			if kind := glue.Header().Rrtype; kind == dns.TypeA || kind == dns.TypeAAAA {
+				reply.Extra = append(reply.Extra, glue)
+			}
+		}
+	}
 }
 
 func (server *Server) origin(name string) string {
@@ -307,6 +399,10 @@ func (server *Server) answer(reply *dns.Msg, name string, kind uint16) {
 
 	reply.Answer = matching(records, kind)
 	if len(reply.Answer) > 0 {
+		if kind == dns.TypeNS && !server.isBare() {
+			server.addresses(reply)
+		}
+
 		return
 	}
 

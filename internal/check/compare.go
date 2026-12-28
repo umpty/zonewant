@@ -184,7 +184,8 @@ func Compare(fleet *Fleet, answers map[*Server]map[Question]*Answer, zone *zonef
 		Warnings: slices.Clone(zone.Warnings),
 	}
 
-	result.serverProblems()
+	fileTypes := typesWanted(zone, set)
+	result.serverProblems(answers, fileTypes)
 
 	if fleet.Intercepted {
 		result.Verdict = NotChecked
@@ -515,7 +516,7 @@ func names(list []string) []Shown {
 	return out
 }
 
-func (result *Result) serverProblems() {
+func (result *Result) serverProblems(answers map[*Server]map[Question]*Answer, fileTypes map[uint16]bool) {
 	for _, server := range result.Fleet.Servers {
 		switch server.Status {
 		case Lame:
@@ -523,15 +524,100 @@ func (result *Result) serverProblems() {
 				Kind: NotServing, Name: result.Origin, Type: dns.TypeNS, Servers: []string{server.Label}, Detail: server.Reason,
 			})
 		case Answered:
-			if missed, asked, reason := server.Missed(); missed > 0 {
-				result.Gaps = append(result.Gaps, fmt.Sprintf("%s: %d of %d questions got no usable reply, the first: %s", server.Label, missed, asked, reason))
-			}
+			result.answerProblems(server, answers, fileTypes)
 		case NoAnswer, NotAuthoritative, Failed:
 			result.Gaps = append(result.Gaps, server.Label+": "+server.Reason)
 		}
 	}
 
 	result.Gaps = append(result.Gaps, result.Fleet.Unreached...)
+}
+
+// tolerated tells whether a server may be left out of the result for a type: it
+// is an unusual type that the file does not hold, the server gave no usable
+// answer for it at any name, and no other server has such a record at a name
+// where this one failed.
+func tolerated(server *Server, kind uint16, fileTypes map[uint16]bool, answers map[*Server]map[Question]*Answer) bool {
+	if !Unusual(kind) || fileTypes[kind] {
+		return false
+	}
+
+	asked := false
+
+	for question, answer := range answers[server] {
+		if question.Type != kind {
+			continue
+		}
+
+		asked = true
+
+		if answer.Problem == "" || answer.Status == NotAuthoritative || othersHave(server, question, answers) {
+			return false
+		}
+	}
+
+	return asked
+}
+
+// othersHave tells whether another server gave a record for the question.
+func othersHave(server *Server, question Question, answers map[*Server]map[Question]*Answer) bool {
+	for other, byQuestion := range answers {
+		if other != server && byQuestion[question] != nil && len(byQuestion[question].Items) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// answerProblems names what a server that answered did not answer: the types
+// that it leaves out are one line, the rest decides the result.
+func (result *Result) answerProblems(server *Server, answers map[*Server]map[Question]*Answer, fileTypes map[uint16]bool) {
+	questions := slices.SortedFunc(maps.Keys(answers[server]), compareQuestions)
+	leftOut := map[uint16]string{}
+	missed := 0
+	first := ""
+
+	for _, question := range questions {
+		answer := answers[server][question]
+		if answer.Problem == "" {
+			continue
+		}
+
+		if tolerated(server, question.Type, fileTypes, answers) {
+			if _, ok := leftOut[question.Type]; !ok {
+				leftOut[question.Type] = answer.Problem
+			}
+
+			continue
+		}
+
+		missed++
+
+		if first == "" {
+			first = dns.TypeToString[question.Type] + " at " + strings.TrimSuffix(question.Name, "."+result.Origin) + ": " + answer.Problem
+		}
+	}
+
+	if missed > 0 {
+		result.Gaps = append(result.Gaps, fmt.Sprintf("%s: %d of %d questions got no usable reply, the first: %s", server.Label, missed, len(questions), first))
+	}
+
+	if len(leftOut) > 0 {
+		kinds := slices.Sorted(maps.Keys(leftOut))
+		names := make([]string, len(kinds))
+
+		for index, kind := range kinds {
+			names[index] = dns.TypeToString[kind]
+		}
+
+		note := fmt.Sprintf("%s: not asked by this server: %s (the first reason: %s)", server.Label, strings.Join(names, ", "), leftOut[kinds[0]])
+		if len(server.GivenUp()) > 0 {
+			note += "; the types that it gave no answer for at the first names were not asked at the other names"
+		}
+
+		result.Notes = append(result.Notes, note)
+	}
 }
 
 func (result *Result) serials(live []*Server) {
@@ -645,8 +731,6 @@ func (result *Result) notAsked(answers map[*Server]map[Question]*Answer, zone *z
 		result.NotAsked = append(result.NotAsked, fmt.Sprintf("%d questions that the rules left out: %s", len(left), listQuestions(left, zone.Origin)))
 	}
 
-	result.skippedTypes()
-
 	if fleet.Explicit {
 		result.NotAsked = append(result.NotAsked, "the name servers of the zone, only the servers that were named")
 	}
@@ -704,22 +788,17 @@ func listQuestions(questions []Question, origin string) string {
 	return text
 }
 
-// skippedTypes names, for each server, the types that it did not give and
-// that the file does not hold.
-func (result *Result) skippedTypes() {
-	for _, server := range result.Fleet.Servers {
-		skipped := server.Skipped()
-		if len(skipped) == 0 {
-			continue
-		}
+// typesWanted returns the types that the file holds or that a rule asks for.
+func typesWanted(zone *zonefile.Zone, set *rules.Set) map[uint16]bool {
+	types := map[uint16]bool{}
 
-		kinds := slices.Sorted(maps.Keys(skipped))
-		names := make([]string, len(kinds))
-
-		for index, kind := range kinds {
-			names[index] = dns.TypeToString[kind]
-		}
-
-		result.Notes = append(result.Notes, fmt.Sprintf("%s: not asked by this server: %s (the first reason: %s)", server.Label, strings.Join(names, ", "), skipped[kinds[0]]))
+	for _, record := range zone.Records {
+		types[record.Type] = true
 	}
+
+	for _, target := range set.Any() {
+		types[target.Type] = true
+	}
+
+	return types
 }

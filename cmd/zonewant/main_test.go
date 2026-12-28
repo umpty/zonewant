@@ -896,3 +896,16 @@ func findings(output string) string {
 
 	return strings.Join(kept, "\n")
 }
+
+func TestImportNamesANameServerInsideADelegationThatHasNoAddress(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	got := execute(t, binary, "", append([]string{importCmd, zoneName, "in"}, servers(t, header+body+"in NS ns.in\n")...)...)
+
+	if got.code != 1 {
+		t.Fatalf("outcome = %+v", got)
+	}
+
+	expect(t, "stderr", got.stderr, "no address is known for a name server inside a delegation, so the file cannot be loaded: ns.in.example.test")
+}

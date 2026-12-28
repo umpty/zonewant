@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	origin = "example.test."
-	top    = `
+	subName = "sub.example.test."
+	inName  = "in.example.test."
+	origin  = "example.test."
+	top     = `
 @ SOA ns1 host 1 3600 600 86400 300
 ns1 A 127.0.0.1
 @ NS ns1
@@ -60,7 +62,7 @@ func TestTheGlueOfADelegationIsWritten(t *testing.T) {
 	t.Parallel()
 
 	server := dnstest.Start(t, origin, top+delegation("192.0.2.77"), dnstest.Normal)
-	got := build(t, []string{origin, "www.example.test.", "sub.example.test."}, server)
+	got := build(t, []string{origin, "www.example.test.", subName}, server)
 
 	if !strings.Contains(got.Text, "ns.sub.example.test.\t300\tIN\tA\t192.0.2.77") || !strings.Contains(got.Text, "sub.example.test.\t300\tIN\tNS") {
 		t.Errorf("zone file:\n%s", got.Text)
@@ -76,7 +78,7 @@ func TestGlueThatTheServersDisagreeOnIsLeftOutAndNamed(t *testing.T) {
 
 	one := dnstest.Start(t, origin, top+delegation("192.0.2.77"), dnstest.Normal)
 	two := dnstest.Start(t, origin, top+delegation("192.0.2.78"), dnstest.Normal)
-	got := build(t, []string{origin, "sub.example.test."}, one, two)
+	got := build(t, []string{origin, subName}, one, two)
 
 	if strings.Contains(got.Text, "IN\tA\t192.0.2.7") || !strings.Contains(strings.Join(got.Disagree, "\n"), "glue of sub NS") {
 		t.Errorf("disagree = %v, zone file:\n%s", got.Disagree, got.Text)
@@ -98,5 +100,92 @@ func TestARecordWithoutAUsableAnswerOfEveryServerIsLeftOut(t *testing.T) {
 
 	if !strings.Contains(got.Text, "www.example.test.\t300\tIN\tA\t192.0.2.1") {
 		t.Errorf("a record that both gave is missing:\n%s", got.Text)
+	}
+}
+
+func buildWithGlue(t *testing.T, names []string, servers ...*dnstest.Server) *importer.Result {
+	t.Helper()
+
+	addrs := make([]netip.AddrPort, len(servers))
+	for index, server := range servers {
+		addrs[index] = server.Addr
+	}
+
+	fleet, err := check.Gather(t.Context(), &check.Base{
+		Origin: origin, Client: &dnsio.Client{Timeout: 5 * time.Second, Tries: 1}, Servers: addrs,
+	})
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+
+	answers := fleet.AskAll(t.Context(), importer.Delegations(origin, names))
+	delegated := importer.Found(fleet, answers, names)
+
+	merge := func(questions []check.Question) {
+		for server, found := range fleet.AskAll(t.Context(), questions) {
+			maps.Copy(answers[server], found)
+		}
+	}
+
+	merge(importer.Questions(origin, names, delegated))
+	merge(importer.GlueQuestions(fleet, answers, delegated))
+
+	return importer.Build(fleet, answers, names, delegated)
+}
+
+const child = "@ SOA ns host 1 3600 600 86400 300\nns A 192.0.2.77\nns AAAA fd00::77\n@ NS ns\n"
+
+func holdingTheChild(t *testing.T) *dnstest.Server {
+	t.Helper()
+
+	server := dnstest.Start(t, origin, top, dnstest.Normal)
+	server.Add(t, inName, child)
+
+	return server
+}
+
+func TestGlueOfAChildThatTheServerAlsoHoldsIsWritten(t *testing.T) {
+	t.Parallel()
+
+	got := buildWithGlue(t, []string{origin, inName}, holdingTheChild(t))
+
+	for _, want := range []string{"ns.in.example.test.\t300\tIN\tA\t192.0.2.77", "ns.in.example.test.\t300\tIN\tAAAA\tfd00::77"} {
+		if !strings.Contains(got.Text, want) {
+			t.Errorf("zone file lacks %q:\n%s", want, got.Text)
+		}
+	}
+}
+
+func TestGlueIsAskedForWhenTheAnswerHasNone(t *testing.T) {
+	t.Parallel()
+
+	server := holdingTheChild(t)
+	server.WithoutAdditional()
+
+	got := buildWithGlue(t, []string{origin, inName}, server)
+	if !strings.Contains(got.Text, "ns.in.example.test.\t300\tIN\tA\t192.0.2.77") || len(got.NoGlue) != 0 {
+		t.Errorf("no glue = %v, zone file:\n%s", got.NoGlue, got.Text)
+	}
+}
+
+func TestANameServerInsideADelegationWithoutAnAddressIsNamed(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, origin, top+"in NS ns.in\n", dnstest.Normal)
+
+	got := buildWithGlue(t, []string{origin, inName}, server)
+	if len(got.NoGlue) != 1 || got.NoGlue[0] != "ns.in.example.test" {
+		t.Errorf("no glue = %v, zone file:\n%s", got.NoGlue, got.Text)
+	}
+}
+
+func TestAGlueAddressThatIsAlsoAnAddressOfTheZoneIsWrittenOnce(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, origin, top+"sub NS ns1\n", dnstest.Normal)
+	got := buildWithGlue(t, []string{origin, "ns1.example.test.", subName}, server)
+
+	if count := strings.Count(got.Text, "ns1.example.test.\t300\tIN\tA\t127.0.0.1"); count != 1 || got.Records != strings.Count(got.Text, "\n")-2 {
+		t.Errorf("the address is written %d times, %d records:\n%s", count, got.Records, got.Text)
 	}
 }

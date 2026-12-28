@@ -90,6 +90,12 @@ func askForImport(ctx context.Context, fleet *check.Fleet, names []string) (answ
 
 	merge(names)
 
+	if glue := importer.GlueQuestions(fleet, answers, delegated); len(glue) > 0 {
+		for server, found := range fleet.AskAll(ctx, glue) {
+			maps.Copy(answers[server], found)
+		}
+	}
+
 	if more := importer.Followups(fleet, answers, names); len(more) > 0 {
 		names = append(names, more...)
 
@@ -112,6 +118,7 @@ func finishImport(streams Streams, fleet *check.Fleet, built *importer.Result) i
 	}{
 		{"not written, the name servers answer differently", built.Disagree},
 		{"not written, no usable reply", built.Gaps},
+		{"no address is known for a name server inside a delegation, so the file cannot be loaded", built.NoGlue},
 		{"same as the wildcard, written anyway", built.Wildcards},
 		{"not asked", gaps},
 	} {
@@ -123,7 +130,7 @@ func finishImport(streams Streams, fleet *check.Fleet, built *importer.Result) i
 	streams.sayf("%d records from %d name servers. Records under names that were not listed are not in the file.", built.Records, len(fleet.Live()))
 
 	switch {
-	case len(built.Disagree) > 0:
+	case len(built.Disagree) > 0 || len(built.NoGlue) > 0:
 		return ExitDifferent
 	case len(built.Gaps) > 0 || len(gaps) > 0 || len(fleet.Live()) == 0:
 		return ExitUnchecked

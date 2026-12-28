@@ -36,6 +36,7 @@ const (
 const (
 	maxRulesBytes = 1 << 20
 	announceAfter = 10 * time.Second
+	udpTries      = 2
 )
 
 // Streams are the files the program reads and writes.
@@ -372,11 +373,15 @@ func withLimit(ctx context.Context, settings *options) (context.Context, context
 func announce(streams Streams, settings *options) func(questions, servers, workers int, slowest time.Duration) {
 	return func(questions, servers, workers int, slowest time.Duration) {
 		estimate := plan.Estimate(questions, settings.rate, workers, slowest)
+		silent := plan.SilentType(settings.timeout, workers, check.GiveUpAfter(), udpTries)
+
 		if estimate < announceAfter {
 			return
 		}
 
 		streams.sayf("zonewant: %d questions for each of %d servers, about %s at %d a second and %s a reply", questions, servers, estimate.Round(time.Second), settings.rate, slowest.Round(time.Millisecond))
+
+		streams.sayf("zonewant: a type that a server gives no answer for costs at most about %s more, and then it is not asked of that server any more", silent.Round(time.Second))
 
 		if !plan.Fits(estimate, settings.maxTime) {
 			streams.sayf("zonewant: that is more than --max-time %s: the run will stop before it is done, and nothing is compared. Raise --max-time or --rate", settings.maxTime)
