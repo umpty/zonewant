@@ -12,17 +12,20 @@
 | `servers[].address` | string | Address and port |
 | `servers[].status` | string | `answered`, `does not serve the zone`, `no answer`, `not authoritative` or `failed` |
 | `servers[].reason` | string | Why, when the status is not `answered` |
-| `servers[].in_parent` | bool | The parent zone names this server |
+| `servers[].in_parent` | bool | The parent zone names this server. False when the parent could not be seen |
 | `servers[].in_zone` | bool | A server of the zone names it |
 | `servers[].serial` | number or null | The serial of the SOA record |
 | `findings` | list | What differs |
-| `findings[].kind` | string | `missing`, `extra`, `different`, `delegation` or `lame` |
+| `findings[].kind` | string | `missing`, `extra`, `different`, `delegation`, `glue` or `lame` |
 | `findings[].name`, `findings[].type` | string | The record. The name has a final dot |
 | `findings[].servers` | list | The servers it holds for |
 | `findings[].on_all_servers` | bool | Every server that answered is in `servers` |
 | `findings[].missing`, `findings[].extra` | list | Values that the file wants and the servers lack, and values that the servers have and the file lacks. Each has `type`, `text` and `id` |
 | `findings[].detail` | string | For example `the name does not exist`, or `the same as the wildcard *.example.test` |
-| `records` | object | `wanted`, `as_wanted`, `differing` and `not_checked`: how many records of the file |
+| `not_asked` | list | What was not asked: names that are not in the file, the other types, and more |
+| `parent_seen` | bool | False when the servers that were asked hold the parent zone too, so that the list of the parent could not be seen |
+| `questions_per_server` | number | How many questions each server was asked |
+| `records` | object | `wanted`, `as_wanted`, `differing`, `not_checked` and `as_wanted_on_servers_reached`: how many records of the file, and how many were as wanted on every server that answered, also when other servers did not |
 | `not_checked` | list | What could not be checked, one text each |
 | `warnings`, `notes` | list | Faults in the file such as a missing final dot, and facts such as different serials. They never change the exit code |
 | `not_compared` | object | `dnssec_records`, `records_below_delegations`, `ignored_by_rules`, `soa` and `ttl` |

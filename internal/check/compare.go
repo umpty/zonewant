@@ -3,6 +3,7 @@ package check
 import (
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -34,6 +35,7 @@ const (
 	Replaced   Kind = "different"
 	Delegation Kind = "delegation"
 	NotServing Kind = "lame"
+	Glue       Kind = "glue"
 )
 
 // Shown is a value with the type it belongs to.
@@ -67,11 +69,27 @@ type Result struct {
 	Findings []Finding
 	// Wanted, AsWanted, Differing and Unchecked count the records of the file.
 	Wanted, AsWanted, Differing, Unknown int
-	Gaps                                 []string
-	Warnings                             []string
-	Notes                                []string
-	Skipped                              Skipped
-	Verdict                              Verdict
+	// OnReached counts the records that are as they should be on every server
+	// that answered, whether or not every server of the zone answered.
+	OnReached int
+	// NotAsked says what the check did not ask.
+	NotAsked []string
+	// Questions is the number of questions that each server was asked.
+	Questions int
+	Gaps      []string
+	Warnings  []string
+	Notes     []string
+	Skipped   Skipped
+	Verdict   Verdict
+}
+
+const anyKey = "any"
+
+// lookState says what was seen when the servers were asked about one record.
+type lookState struct {
+	// unchecked is set when a server of the zone was not heard, problem when
+	// a server that answered gave no usable reply.
+	unchecked, problem bool
 }
 
 type wantSet struct {
@@ -98,6 +116,12 @@ func Questions(zone *zonefile.Zone, set *rules.Set) []Question {
 
 	var questions []Question
 
+	for _, target := range set.Any() {
+		if !set.Ignored(target.Name, target.Type) {
+			questions = append(questions, Question{Name: target.Name, Type: target.Type})
+		}
+	}
+
 	for name, types := range held {
 		for _, kind := range typesAt(name, zone.Origin, types, set) {
 			questions = append(questions, Question{Name: name, Type: kind})
@@ -106,17 +130,26 @@ func Questions(zone *zonefile.Zone, set *rules.Set) []Question {
 
 	slices.SortFunc(questions, compareQuestions)
 
-	return questions
+	return slices.Compact(questions)
 }
 
 func typesAt(name, origin string, held map[uint16]bool, set *rules.Set) []uint16 {
 	asked := maps.Clone(held)
 
-	if name == origin || !held[dns.TypeNS] {
-		for _, kind := range ProbeTypes(name) {
-			if !set.Ignored(name, kind) {
-				asked[kind] = true
-			}
+	var more []uint16
+
+	switch {
+	case name == origin:
+		more = append(ProbeTypes(name), dns.TypeNS)
+	case held[dns.TypeNS]:
+		more = []uint16{dns.TypeNS, dns.TypeDS}
+	default:
+		more = ProbeTypes(name)
+	}
+
+	for _, kind := range more {
+		if !set.Ignored(name, kind) {
+			asked[kind] = true
 		}
 	}
 
@@ -131,16 +164,13 @@ func compareQuestions(a, b Question) int {
 	return int(a.Type) - int(b.Type)
 }
 
-// ProbeTypes returns the types that are asked at a name besides those of the
-// file.
-func ProbeTypes(name string) []uint16 {
-	types := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeMX, dns.TypeTXT, dns.TypeCAA, dns.TypeHTTPS}
-
-	if strings.HasPrefix(name, "_") {
-		types = append(types, dns.TypeSRV, dns.TypeTLSA)
+// ProbeTypes returns the types that are asked at every name of the file,
+// besides those that the file holds there.
+func ProbeTypes(_ string) []uint16 {
+	return []uint16{
+		dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeMX, dns.TypeTXT, dns.TypeSRV, dns.TypeCAA, dns.TypeSSHFP,
+		dns.TypeNAPTR, dns.TypeHTTPS, dns.TypeSVCB, dns.TypeTLSA, dns.TypeDNAME, dns.TypePTR, dns.TypeLOC, dns.TypeURI,
 	}
-
-	return types
 }
 
 // Compare sets what the servers said against the file.
@@ -174,7 +204,9 @@ func Compare(fleet *Fleet, answers map[*Server]map[Question]*Answer, zone *zonef
 	}
 
 	result.delegation(live)
+	result.glue()
 	result.serials(live)
+	result.notAsked()
 
 	if result.Wanted == 0 && len(wants) == 0 {
 		result.Gaps = append(result.Gaps, "the file holds no record to compare")
@@ -211,6 +243,17 @@ func wanted(zone *zonefile.Zone, set *rules.Set, skipped *Skipped) []*wantSet {
 		}
 
 		entry.values[record.Value.Key] = record.Value
+	}
+
+	for _, target := range set.Any() {
+		question := Question{Name: target.Name, Type: target.Type}
+		if index[question] != nil || set.Ignored(target.Name, target.Type) {
+			continue
+		}
+
+		entry := &wantSet{name: target.Name, kind: target.Type, values: map[string]rdata.Value{}, exists: true}
+		index[question] = entry
+		order = append(order, entry)
 	}
 
 	return order
@@ -258,11 +301,12 @@ func (result *Result) record(want *wantSet, live []*Server, answers map[*Server]
 	question := Question{Name: want.name, Type: want.kind}
 	groups := map[string]*Finding{}
 	unchecked := !result.Fleet.Complete() || len(live) == 0
+	look := lookState{unchecked: unchecked, problem: len(live) == 0}
 
 	for _, server := range live {
 		answer := answers[server][question]
 		if answer == nil || answer.Problem != "" {
-			unchecked = true
+			look.unchecked, look.problem = true, true
 
 			continue
 		}
@@ -290,11 +334,11 @@ func (result *Result) record(want *wantSet, live []*Server, answers map[*Server]
 		finding.Servers = append(finding.Servers, server.Label)
 	}
 
-	result.tally(want, groups, unchecked)
+	result.tally(want, groups, look)
 	result.keep(groups, len(live))
 }
 
-func (result *Result) tally(want *wantSet, groups map[string]*Finding, unchecked bool) {
+func (result *Result) tally(want *wantSet, groups map[string]*Finding, look lookState) {
 	missing := map[string]bool{}
 
 	for _, finding := range groups {
@@ -305,8 +349,8 @@ func (result *Result) tally(want *wantSet, groups map[string]*Finding, unchecked
 
 	keys := slices.Collect(maps.Keys(want.values))
 	if want.exists {
-		keys = keys[:1]
-		missing = map[string]bool{keys[0]: len(groups) > 0}
+		keys = []string{anyKey}
+		missing = map[string]bool{anyKey: len(groups) > 0}
 	}
 
 	for _, key := range keys {
@@ -315,10 +359,15 @@ func (result *Result) tally(want *wantSet, groups map[string]*Finding, unchecked
 		switch {
 		case missing[key]:
 			result.Differing++
-		case unchecked:
+		case look.unchecked:
 			result.Unknown++
+
+			if !look.problem {
+				result.OnReached++
+			}
 		default:
 			result.AsWanted++
+			result.OnReached++
 		}
 	}
 }
@@ -326,7 +375,7 @@ func (result *Result) tally(want *wantSet, groups map[string]*Finding, unchecked
 func difference(want *wantSet, answer *Answer) (missing, extra []rdata.Value) {
 	if want.exists {
 		if len(answer.Items) == 0 {
-			return []rdata.Value{{Key: "any", Text: "any " + dns.TypeToString[want.kind] + " record"}}, nil
+			return []rdata.Value{{Key: anyKey, Text: "any " + dns.TypeToString[want.kind] + " record"}}, nil
 		}
 
 		return nil, nil
@@ -542,4 +591,55 @@ func familyName(family discover.Family) string {
 	}
 
 	return "IPv4"
+}
+
+func (result *Result) glue() {
+	for _, each := range result.Fleet.Glue {
+		result.Findings = append(result.Findings, Finding{
+			Kind: Glue, Name: each.Host, Type: dns.TypeA,
+			Detail: "the parent gives " + addrList(each.Glue) + " for it, the zone gives " + addrList(each.Zone),
+		})
+	}
+}
+
+func addrList(addrs []netip.Addr) string {
+	if len(addrs) == 0 {
+		return "no address"
+	}
+
+	parts := make([]string, len(addrs))
+	for index, addr := range addrs {
+		parts[index] = addr.String()
+	}
+
+	return strings.Join(parts, ", ")
+}
+
+// notAsked says what the check leaves alone, so that no line of the output
+// suggests more than was looked at.
+func (result *Result) notAsked() {
+	fleet := result.Fleet
+
+	names := make([]string, 0, len(ProbeTypes("")))
+	for _, kind := range ProbeTypes("") {
+		names = append(names, dns.TypeToString[kind])
+	}
+
+	result.NotAsked = append(result.NotAsked,
+		"names that are not in the file",
+		"at a name of the file, any type but "+strings.Join(names, ", ")+" and what the file holds",
+		"at a delegation, any type but NS and DS",
+	)
+
+	if fleet.Explicit {
+		result.NotAsked = append(result.NotAsked, "the name servers of the zone, only the servers that were named")
+	}
+
+	if !fleet.Explicit && !fleet.Delegation.Known {
+		result.Notes = append(result.Notes, "the parent's list of name servers could not be seen: the servers that were asked hold the parent zone as well, so what the parent says is unknown")
+	}
+
+	if fleet.Family != discover.Both {
+		result.NotAsked = append(result.NotAsked, "the addresses of the other family of addresses, "+familyName(fleet.Family)+" only")
+	}
 }

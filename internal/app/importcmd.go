@@ -12,6 +12,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/umpty/zonewant/internal/check"
+	"github.com/umpty/zonewant/internal/dnsname"
 	"github.com/umpty/zonewant/internal/importer"
 	"github.com/umpty/zonewant/internal/render"
 	"github.com/umpty/zonewant/internal/zonefile"
@@ -41,6 +42,11 @@ func runImport(ctx context.Context, arguments []string, streams Streams) int {
 		return fail(streams, err)
 	}
 
+	ctx, cancel := withLimit(ctx, settings)
+	defer cancel()
+
+	settings.announce = announce(streams, settings)
+
 	config, err := base(settings)
 	if err != nil {
 		return fail(streams, err)
@@ -59,28 +65,38 @@ func runImport(ctx context.Context, arguments []string, streams Streams) int {
 		return ExitUnchecked
 	}
 
-	answers, names := askForImport(ctx, fleet, names)
+	answers, names, delegated := askForImport(ctx, fleet, names)
 	if err := ctx.Err(); err != nil {
 		return explain(streams, err)
 	}
 
-	return finishImport(streams, fleet, importer.Build(fleet, answers, names))
+	streams.sayf("asked: %s", importer.AskedTypes())
+
+	return finishImport(streams, fleet, importer.Build(fleet, answers, names, delegated))
 }
 
-// askForImport asks for the names, and then for the name servers of the zone
-// that are inside it, because a zone file needs their addresses.
-func askForImport(ctx context.Context, fleet *check.Fleet, names []string) (answers map[*check.Server]map[check.Question]*check.Answer, all []string) {
-	answers = fleet.AskAll(ctx, importer.Questions(fleet.Origin, names))
+// askForImport finds the delegations first, then asks the other questions, and
+// then the name servers of the zone that are inside it, because a zone file
+// needs their addresses.
+func askForImport(ctx context.Context, fleet *check.Fleet, names []string) (answers map[*check.Server]map[check.Question]*check.Answer, all, delegated []string) {
+	answers = fleet.AskAll(ctx, importer.Delegations(fleet.Origin, names))
+	delegated = importer.Found(fleet, answers, names)
 
-	if more := importer.Followups(fleet, answers, names); len(more) > 0 {
-		names = append(names, more...)
-
-		for server, found := range fleet.AskAll(ctx, importer.Questions(fleet.Origin, more)) {
+	merge := func(more []string) {
+		for server, found := range fleet.AskAll(ctx, importer.Questions(fleet.Origin, more, delegated)) {
 			maps.Copy(answers[server], found)
 		}
 	}
 
-	return answers, names
+	merge(names)
+
+	if more := importer.Followups(fleet, answers, names); len(more) > 0 {
+		names = append(names, more...)
+
+		merge(more)
+	}
+
+	return answers, names, delegated
 }
 
 func finishImport(streams Streams, fleet *check.Fleet, built *importer.Result) int {
@@ -185,7 +201,7 @@ func absolute(origin, text string) (string, error) {
 		name = text + "." + origin
 	}
 
-	name = dns.CanonicalName(name)
+	name = dnsname.Canon(name)
 	if _, ok := dns.IsDomainName(name); !ok || !dns.IsSubDomain(origin, name) {
 		return "", fmt.Errorf("%q %w %s", text, errName, origin)
 	}

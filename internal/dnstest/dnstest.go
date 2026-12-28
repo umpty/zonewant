@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
+
+	"github.com/umpty/zonewant/internal/dnsname"
 )
 
 // Behavior tells how a server answers.
@@ -40,6 +42,7 @@ const (
 	Mismatch
 	NoEDNS
 	CutWithoutTCP
+	CutAlways
 )
 
 // Server is a name server for one or more zones.
@@ -126,14 +129,14 @@ func listen(tb testing.TB) (net.PacketConn, net.Listener) {
 func (server *Server) Add(tb testing.TB, origin, text string) {
 	tb.Helper()
 
-	origin = dns.CanonicalName(origin)
+	origin = dnsname.Canon(origin)
 	server.origins = append(server.origins, origin)
 
 	parser := dns.NewZoneParser(strings.NewReader(text), origin, "test")
 	parser.SetDefaultTTL(defaultTTL)
 
 	for rr, ok := parser.Next(); ok; rr, ok = parser.Next() {
-		name := dns.CanonicalName(rr.Header().Name)
+		name := dnsname.Canon(rr.Header().Name)
 		server.data[name] = append(server.data[name], rr)
 	}
 
@@ -169,7 +172,7 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 	}
 
 	question := request.Question[0]
-	name := dns.CanonicalName(question.Name)
+	name := dnsname.Canon(question.Name)
 
 	server.mutex.Lock()
 	server.asked = append(server.asked, name+" "+dns.TypeToString[question.Qtype])
@@ -199,10 +202,16 @@ func (server *Server) disguise(reply *dns.Msg, from net.Addr) {
 		reply.RecursionAvailable = true
 	}
 
-	_, udp := from.(*net.UDPAddr)
-	if udp && (server.behavior == TruncateUDP || server.behavior == CutWithoutTCP) && len(reply.Answer) > 0 {
+	if server.cuts(from) && len(reply.Answer) > 0 {
 		reply.Answer, reply.Truncated = nil, true
 	}
+}
+
+// cuts tells whether a reply to this asker is cut.
+func (server *Server) cuts(from net.Addr) bool {
+	_, udp := from.(*net.UDPAddr)
+
+	return server.behavior == CutAlways || udp && (server.behavior == TruncateUDP || server.behavior == CutWithoutTCP)
 }
 
 // respond fills the reply as the behavior says, and tells whether to send it.
@@ -228,7 +237,7 @@ func (server *Server) respond(request, reply *dns.Msg, name string, kind uint16)
 		reply.Rcode = dns.RcodeRefused
 	case Fail:
 		reply.Rcode = dns.RcodeServerFailure
-	case Normal, Cache, TruncateUDP, CutWithoutTCP, Resolver, Mismatch:
+	case Normal, Cache, TruncateUDP, CutWithoutTCP, CutAlways, Resolver, Mismatch:
 		server.answer(reply, name, kind)
 	}
 
@@ -371,7 +380,7 @@ func (server *Server) refer(reply *dns.Msg, cut string) {
 
 		reply.Ns = append(reply.Ns, rr)
 
-		for _, glue := range server.data[dns.CanonicalName(ns.Ns)] {
+		for _, glue := range server.data[dnsname.Canon(ns.Ns)] {
 			if kind := glue.Header().Rrtype; kind == dns.TypeA || kind == dns.TypeAAAA {
 				reply.Extra = append(reply.Extra, glue)
 			}

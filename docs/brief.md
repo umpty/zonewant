@@ -70,7 +70,7 @@ On the reference machine, an Apple M4 Max, measured while other work ran on it (
 |---|---|---|
 | Start: processor time (user and system) of `--version`, 99th percentile of 200 runs | under 50 ms. Measured 13.4 ms, median 10.6 ms. The wall time depends on the load of the machine, which was 35 | the loop in CONTRIBUTING.md |
 | Reading a zone file of 10,000 records | under 500 ms | `BenchmarkParse10000Records` |
-| Resident memory of a check of 500 names against 2 servers | under 50 MB | `lab/run bench` |
+| Resident memory of a check of 500 names against 2 servers | under 50 MB. Measured 21 MB | `lab/run bench` |
 | Questions at one name server | at most 100 a second, unless `--rate` says otherwise | the pacer test |
 
 ## Entry points
@@ -89,7 +89,8 @@ On the reference machine, an Apple M4 Max, measured while other work ran on it (
 
 - **Exit codes.** 0 equal, 1 different, 2 wrong usage, 3 could not check: the handbook asks for 3, and 2 stays for usage errors.
 - **Authority bit and recursion.** A reply counts only when AA is set and RA is not. A resolver that copies the bit of its upstream (Unbound with a stub zone does) is caught by RA. The price is that a server that is both authoritative and a resolver gives exit code 3 until its recursion is off.
-- **Names of the file only.** For every name in the file the tool asks the types of the file and A, AAAA, CNAME, MX, TXT, CAA and HTTPS (and SRV and TLSA below a name that starts with an underscore), so a record of another type at the same name shows as extra.
+- **Names of the file only.** For every name in the file the tool asks the types of the file and A, AAAA, CNAME, MX, TXT, SRV, CAA, SSHFP, NAPTR, HTTPS, SVCB, TLSA, DNAME, PTR, LOC and URI, NS at the top, and NS and DS at a delegation, so a record of another type at the same name shows as extra. What it does not ask is named in the output.
+- **One list of servers.** Every address of every name server, from the glue of the parent and from the zone itself. A difference between them is a finding.
 - **TXT values are joined** before they are compared. Strings of one TXT record are separate in DNS, but every use of them (SPF, DKIM, verification) reads their concatenation.
 - **The pace.** 100 questions a second per server, because a name server that rate limits identical answers (NSD does by default) answers a fast burst of "no data" replies with cut or lost answers.
 - **A wildcard.** When the answer for a name is the answer of the wildcard of its parent, the finding says so: the name itself may be missing.

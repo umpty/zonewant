@@ -313,3 +313,43 @@ func TestReadsWindowsLineEndingsAndAByteOrderMark(t *testing.T) {
 		t.Errorf("records = %q, SOA = %d", names(zone), zone.SOA)
 	}
 }
+
+func TestTheZoneIsTheOwnerOfTheSOA(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct{ file, text string }{
+		"db.two.test":  {"db.two.test", "$TTL 1h\ntwo.test. IN SOA ns1 host 1 3600 600 86400 300\n"},
+		"two.test.txt": {"two.test.txt", "$ORIGIN two.test.\n@ SOA ns1 host 1 3600 600 86400 300\n"},
+		"root origin":  {"zone", "$ORIGIN .\nsub.two.test. SOA ns1 host 1 3600 600 86400 300\n"},
+		"test origin":  {"x.zone", "$ORIGIN test.\ntwo IN SOA ns1 host 1 3600 600 86400 300\n"},
+	} {
+		got, err := zonefile.Origin([]byte(test.text), test.file, "")
+		if err != nil || got == "" {
+			t.Errorf("%s: %q, %v", name, got, err)
+		}
+	}
+
+	for _, text := range []string{"$ORIGIN test.\ntwo IN SOA ns1 host 1 3600 600 86400 300\n", "$TTL 1h\ntwo.test. IN SOA ns1 host 1 3600 600 86400 300\n"} {
+		if got, err := zonefile.Origin([]byte(text), "db.other.test", ""); err != nil || got != "two.test." {
+			t.Errorf("Origin = %q, %v, want two.test.", got, err)
+		}
+	}
+}
+
+func TestNoZoneNameMentionsTheOption(t *testing.T) {
+	t.Parallel()
+
+	_, err := zonefile.Origin([]byte("www A 192.0.2.1\n"), "zone", "")
+	if err == nil || !strings.Contains(err.Error(), "--origin") {
+		t.Errorf("error = %v", err)
+	}
+}
+
+func TestOwnerNamesAreOneSpelling(t *testing.T) {
+	t.Parallel()
+
+	zone := parse(t, "my\\032printer TXT \"x\"\n\\119ww A 192.0.2.1\n")
+	if zone.Records[0].Name != "my\\ printer.example.com." || zone.Records[1].Name != "www.example.com." {
+		t.Errorf("names = %q, %q", zone.Records[0].Name, zone.Records[1].Name)
+	}
+}

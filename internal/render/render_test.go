@@ -53,7 +53,7 @@ func TestLongTXTValuesAreCutWithAnID(t *testing.T) {
 	for _, test := range []struct{ name, value, want string }{
 		{"token after a name", "google-site-verification=SECRETTOKEN1234567890", `"google-site-verification=..."`},
 		{"no equals sign", "SECRETTOKEN1234567890ABCDEF", `"SECRETTOKEN12345..."`},
-		{"short equals sign", "v=spf1 include:SECRETHOST.example.com ~all", `"v=spf1 include:S..."`},
+		{"short equals sign", "v=other include:SECRETHOST.example.com ~all", `"v=other include:..."`},
 		{"short value", "v=DMARC1", `"v=DMARC1"`},
 	} {
 		got := render.Value(txt(test.value), options)
@@ -280,5 +280,61 @@ func TestDelegationFindingNamesTheServerFirst(t *testing.T) {
 	want := "@  NS  ns2 names ns1.example.com, but the parent zone com names ns1.example.com, ns2.example.com\n"
 	if !strings.Contains(out.String(), want) {
 		t.Errorf("output:\n%s\nwant a line %q", out.String(), want)
+	}
+}
+
+func TestPolicyTXTValuesAreShownWhole(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []string{"v=spf1 include:_spf.example.net include:other.example.org ~all", "V=DMARC1; p=reject; rua=mailto:d@example.com;"} {
+		if got := render.Value(txt(value), render.Options{}); got != `"`+value+`"` {
+			t.Errorf("Value = %q", got)
+		}
+	}
+}
+
+func TestLinesOfAnErrorAreKeptApart(t *testing.T) {
+	t.Parallel()
+
+	if got := render.SafeLines("first\nsecond \x1b[0m\n"); got != "first\nsecond \\u{1b}[0m" {
+		t.Errorf("SafeLines = %q", got)
+	}
+}
+
+func TestSummarySaysWhatWasFineOnTheServersReached(t *testing.T) {
+	t.Parallel()
+
+	made := result()
+	made.Wanted, made.AsWanted, made.OnReached, made.Differing, made.Unknown = 6, 0, 6, 0, 6
+
+	var out bytes.Buffer
+	if err := render.Text(&out, made, render.Options{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(out.String(), "6 of 6 records as they should be on the name servers that answered") {
+		t.Errorf("output:\n%s", out.String())
+	}
+}
+
+func TestNotAskedIsSaidInTextAndJSON(t *testing.T) {
+	t.Parallel()
+
+	made := result()
+	made.NotAsked = []string{"names that are not in the file"}
+
+	var text, document bytes.Buffer
+
+	if err := render.Text(&text, made, render.Options{Quiet: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := render.JSON(&document, made, render.Options{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(text.String(), "Not asked: names that are not in the file") || !strings.Contains(document.String(), `"not_asked"`) ||
+		!strings.Contains(document.String(), `"parent_seen"`) {
+		t.Errorf("text:\n%s\njson:\n%s", text.String(), document.String())
 	}
 }

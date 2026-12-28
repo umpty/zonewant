@@ -8,10 +8,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/umpty/zonewant/internal/dnsname"
 )
 
 const (
@@ -78,15 +79,23 @@ func (c *Client) exchangeAll(ctx context.Context, server netip.AddrPort, asked *
 		return nil, err
 	}
 
-	over, tcpErr := exchange(ctx, "tcp", asked, target, c.timeout())
+	return c.overTCP(ctx, asked, target, err)
+}
+
+// overTCP asks again over TCP. udpErr is why UDP did not do, or nil when the
+// reply was cut.
+func (c *Client) overTCP(ctx context.Context, asked *dns.Msg, target netip.AddrPort, udpErr error) (*dns.Msg, error) {
+	over, err := exchange(ctx, "tcp", asked, target, c.timeout())
 
 	switch {
-	case tcpErr == nil:
+	case err == nil && over.Truncated:
+		return nil, fmt.Errorf("%w: the reply was cut over TCP as well", ErrUnreachable)
+	case err == nil:
 		return over, nil
-	case err != nil:
-		return nil, err
+	case udpErr != nil:
+		return nil, udpErr
 	default:
-		return nil, fmt.Errorf("%w: the reply was cut and TCP failed: %w", ErrUnreachable, tcpErr)
+		return nil, fmt.Errorf("%w: the reply was cut and TCP failed: %w", ErrUnreachable, err)
 	}
 }
 
@@ -161,7 +170,7 @@ func exchange(ctx context.Context, network string, asked *dns.Msg, target netip.
 
 	if !reply.Response || len(reply.Question) != 1 ||
 		reply.Question[0].Qtype != asked.Question[0].Qtype ||
-		!strings.EqualFold(reply.Question[0].Name, asked.Question[0].Name) {
+		!dnsname.Same(reply.Question[0].Name, asked.Question[0].Name) {
 		return nil, ErrBadReply
 	}
 

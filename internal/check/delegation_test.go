@@ -15,6 +15,8 @@ import (
 	"github.com/umpty/zonewant/internal/rules"
 )
 
+const rootAddr = "192.0.2.1"
+
 const (
 	rootText = `
 @ SOA a.root. host 1 3600 600 86400 300
@@ -41,13 +43,19 @@ type chain struct {
 func newChain(t *testing.T, child1, child2 string, behaviors ...dnstest.Behavior) *chain {
 	t.Helper()
 
+	return newChainWith(t, tldText, child1, child2, behaviors...)
+}
+
+func newChainWith(t *testing.T, tld, child1, child2 string, behaviors ...dnstest.Behavior) *chain {
+	t.Helper()
+
 	if len(behaviors) == 0 {
 		behaviors = []dnstest.Behavior{dnstest.Normal, dnstest.Normal}
 	}
 
 	servers := map[string]*dnstest.Server{
-		"192.0.2.1":  dnstest.Start(t, ".", rootText, dnstest.Normal),
-		"192.0.2.2":  dnstest.Start(t, "test.", tldText, dnstest.Normal),
+		rootAddr:     dnstest.Start(t, ".", rootText, dnstest.Normal),
+		"192.0.2.2":  dnstest.Start(t, "test.", tld, dnstest.Normal),
 		"192.0.2.11": dnstest.Start(t, origin, child1, behaviors[0]),
 		"192.0.2.12": dnstest.Start(t, origin, child2, behaviors[1]),
 	}
@@ -80,7 +88,7 @@ func childZone(nameServers ...string) string {
 		text.WriteString("@ NS " + name + "\n")
 	}
 
-	return text.String() + body
+	return text.String() + "ns1 A 192.0.2.11\nns2 A 192.0.2.12\n" + body
 }
 
 func (c *chain) run(t *testing.T, want string) *check.Result {

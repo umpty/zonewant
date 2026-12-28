@@ -10,6 +10,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/umpty/zonewant/internal/check"
+	"github.com/umpty/zonewant/internal/dnsname"
 	"github.com/umpty/zonewant/internal/render"
 )
 
@@ -27,10 +28,57 @@ type Result struct {
 	Wildcards []string
 }
 
-// Questions lists what is asked for the names: every common type, and for the
-// zone itself the name servers as well. The wildcard of the zone is asked
+// AskedTypes says in words which types are asked, for the output.
+func AskedTypes() string {
+	names := make([]string, 0, len(check.ProbeTypes("")))
+	for _, kind := range check.ProbeTypes("") {
+		names = append(names, dns.TypeToString[kind])
+	}
+
+	return strings.Join(names, ", ") + " at every name, NS at the top of the zone, NS and DS and the glue at a delegation"
+}
+
+// Delegations lists the questions that find out which names are delegated:
+// the name servers at every name but the top.
+func Delegations(origin string, names []string) []check.Question {
+	var questions []check.Question
+
+	for _, name := range names {
+		if name != origin {
+			questions = append(questions, check.Question{Name: name, Type: dns.TypeNS})
+		}
+	}
+
+	return questions
+}
+
+// Found returns the names that a server of the zone gave name servers for.
+func Found(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*check.Answer, names []string) []string {
+	var found []string
+
+	for _, name := range names {
+		if name == fleet.Origin {
+			continue
+		}
+
+		for _, server := range fleet.Live() {
+			if answer := answers[server][check.Question{Name: name, Type: dns.TypeNS}]; answer != nil && answer.Problem == "" && len(answer.Items) > 0 {
+				found = append(found, name)
+
+				break
+			}
+		}
+	}
+
+	return found
+}
+
+// Questions lists what is asked for the names, once the delegations are
+// known: every type that the tool knows at a name, the name servers at the top
+// of the zone, and NS and DS at a delegation. A name below a delegation is not
+// asked: the delegation gives its glue. The wildcard of the zone is asked
 // too, to find names that only exist through it.
-func Questions(origin string, names []string) []check.Question {
+func Questions(origin string, names, delegated []string) []check.Question {
 	seen := map[check.Question]bool{}
 
 	var questions []check.Question
@@ -44,11 +92,22 @@ func Questions(origin string, names []string) []check.Question {
 	}
 
 	for _, name := range names {
-		for _, kind := range check.ProbeTypes(name) {
-			add(name, kind)
-		}
+		switch {
+		case name == origin:
+			for _, kind := range check.ProbeTypes(name) {
+				add(name, kind)
+			}
 
-		add(name, dns.TypeNS)
+			add(name, dns.TypeNS)
+		case slices.Contains(delegated, name):
+			add(name, dns.TypeNS)
+			add(name, dns.TypeDS)
+		case below(name, delegated):
+		default:
+			for _, kind := range check.ProbeTypes(name) {
+				add(name, kind)
+			}
+		}
 	}
 
 	for _, kind := range check.ProbeTypes("*." + origin) {
@@ -56,6 +115,10 @@ func Questions(origin string, names []string) []check.Question {
 	}
 
 	return questions
+}
+
+func below(name string, delegated []string) bool {
+	return slices.ContainsFunc(delegated, func(cut string) bool { return name != cut && dns.IsSubDomain(cut, name) })
 }
 
 // Followups names the name servers of the zone that are inside the zone and
@@ -70,7 +133,7 @@ func Followups(fleet *check.Fleet, answers map[*check.Server]map[check.Question]
 				continue
 			}
 
-			target := dns.CanonicalName(ns.Ns)
+			target := dnsname.Canon(ns.Ns)
 			if dns.IsSubDomain(fleet.Origin, target) && !slices.Contains(names, target) && !slices.Contains(more, target) {
 				more = append(more, target)
 			}
@@ -83,7 +146,7 @@ func Followups(fleet *check.Fleet, answers map[*check.Server]map[check.Question]
 }
 
 // Build writes the zone file of the records that every server agrees on.
-func Build(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*check.Answer, names []string) *Result {
+func Build(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*check.Answer, names, delegated []string) *Result {
 	result := &Result{}
 	live := fleet.Live()
 
@@ -91,7 +154,7 @@ func Build(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*che
 
 	listed := slices.Contains(names, "*."+fleet.Origin)
 
-	for _, question := range Questions(fleet.Origin, names) {
+	for _, question := range Questions(fleet.Origin, names, delegated) {
 		if question.Name == "*."+fleet.Origin && !listed {
 			continue
 		}
@@ -105,6 +168,7 @@ func Build(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*che
 			result.Disagree = append(result.Disagree, label(question, fleet.Origin))
 		case stateSame:
 			lines = append(lines, linesOf(items)...)
+			lines = append(lines, glueLines(live, answers, question)...)
 
 			if wildcard(fleet, live, answers, question, items) {
 				result.Wildcards = append(result.Wildcards, label(question, fleet.Origin))
@@ -210,12 +274,33 @@ func childOf(name, origin string) bool {
 	return parent == origin
 }
 
+// glueLines returns the glue that the referral of a delegation gave, as far as
+// every server gave the same.
+func glueLines(live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, question check.Question) []line {
+	if question.Type != dns.TypeNS || len(live) == 0 {
+		return nil
+	}
+
+	first := answers[live[0]][question]
+	if first == nil {
+		return nil
+	}
+
+	var items []check.Item
+
+	for _, item := range first.Glue {
+		items = append(items, item)
+	}
+
+	return linesOf(items)
+}
+
 func linesOf(items []check.Item) []line {
 	out := make([]line, 0, len(items))
 
 	for _, item := range items {
 		record := dns.Copy(item.RR)
-		record.Header().Name = dns.CanonicalName(record.Header().Name)
+		record.Header().Name = dnsname.Canon(record.Header().Name)
 
 		out = append(out, line{name: record.Header().Name, kind: record.Header().Rrtype, key: item.Value.Key, text: record.String()})
 	}

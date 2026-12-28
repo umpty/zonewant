@@ -123,3 +123,16 @@ func FuzzNormalize(f *testing.F) {
 		}
 	})
 }
+
+func TestTargetsInsideHTTPSAreLowerCased(t *testing.T) {
+	t.Parallel()
+
+	left, right := value(t, "htt.test. IN HTTPS 0 WWW.many.test."), value(t, "htt.test. IN HTTPS 0 www.many.test.")
+	if left.Key != right.Key {
+		t.Errorf("%q and %q differ", left.Key, right.Key)
+	}
+
+	if one, other := value(t, "a.test. IN SVCB 1 Pool.TEST."), value(t, "a.test. IN SVCB 1 pool.test."); one.Key != other.Key {
+		t.Errorf("%q and %q differ", one.Key, other.Key)
+	}
+}

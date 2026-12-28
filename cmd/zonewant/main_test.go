@@ -29,6 +29,7 @@ const (
 	aZone       = "a.zone"
 	zoneName    = "example.test"
 	onlyIPv4    = "--only-ipv4"
+	ignoreFlag  = "--ignore"
 	wwwName     = "www"
 )
 
@@ -245,7 +246,7 @@ func TestSilentServerExitsThree(t *testing.T) {
 	expect(t, "stdout", got.stdout, "not checked: "+silent.Addr.String()+": no answer within 1s")
 	expect(t, "stdout", got.stdout, "9 not checked")
 
-	if strings.Contains(got.stdout, "9 of 9 records as they should be") {
+	if strings.Contains(got.stdout, "9 of 9 records as they should be.") {
 		t.Errorf("says that everything is as it should be:\n%s", got.stdout)
 	}
 }
@@ -497,7 +498,7 @@ func TestIgnoreRulesFromOptionsAndFile(t *testing.T) {
 
 	expect(t, "stdout", got.stdout, "extra  A")
 
-	got = execute(t, binary, "", append(arguments, "--ignore", "any extra A")...)
+	got = execute(t, binary, "", append(arguments, ignoreFlag, "any extra A")...)
 	if got.code != 1 {
 		t.Errorf("exists rule on a missing name = %+v", got)
 	}
@@ -507,7 +508,7 @@ func TestIgnoreEverythingIsRefused(t *testing.T) {
 	t.Parallel()
 
 	binary := build(t)
-	arguments := append([]string{check, zoneFile(t, header+body), "--ignore", "@"}, servers(t, header+body)...)
+	arguments := append([]string{check, zoneFile(t, header+body), ignoreFlag, "@"}, servers(t, header+body)...)
 	got := execute(t, binary, "", arguments...)
 
 	if got.code != 3 || !strings.Contains(got.stderr, "whole zone") {
@@ -698,7 +699,7 @@ func TestEveryRecordLeftOutIsNotEqual(t *testing.T) {
 	t.Parallel()
 
 	binary := build(t)
-	got := execute(t, binary, "", append([]string{check, zoneFile(t, "www A 192.0.2.1\n"), "--ignore", "www"}, servers(t, header+body)...)...)
+	got := execute(t, binary, "", append([]string{check, zoneFile(t, "www A 192.0.2.1\n"), ignoreFlag, "www"}, servers(t, header+body)...)...)
 
 	if got.code != 3 {
 		t.Errorf("outcome = %+v", got)
@@ -774,4 +775,111 @@ func TestRulesAndNamesFilesHaveALimit(t *testing.T) {
 	if got.code != 3 || !strings.Contains(got.stderr, "too large") {
 		t.Errorf("names: %+v", got)
 	}
+}
+
+func TestImportAsksEveryTypeAndSaysSo(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	live := header + body + `
+sub NS ns.sub.example.test.
+sub DS 12345 13 2 49FD46E6C4B45C55D4AC3E3C9A5D3C7F4E3BD1B8D34B3B7A3E3F4A5B6C7D8E9F
+ns.sub A 192.0.2.99
+www SSHFP 1 1 123456789ABCDEF67890123456789ABCDEF67890
+www NAPTR 100 10 "u" "E2U+sip" "!^.*$!sip:x@example.test!" .
+www URI 1 1 "https://example.test/"
+www LOC 52 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m
+`
+	got := execute(t, binary, "", append([]string{importCmd, zoneName, wwwName, "sub", "ns.sub"}, servers(t, live)...)...)
+	if got.code != 0 {
+		t.Fatalf("outcome = %+v", got)
+	}
+
+	for _, want := range []string{"sub.example.test.\t300\tIN\tNS\tns.sub.example.test.", "sub.example.test.\t300\tIN\tDS", "ns.sub.example.test.\t300\tIN\tA\t192.0.2.99", "SSHFP", "NAPTR", "URI", "LOC"} {
+		expect(t, "zone file", got.stdout, want)
+	}
+
+	expect(t, "stderr", got.stderr, "asked: A, AAAA, CNAME, MX, TXT, SRV, CAA, SSHFP, NAPTR, HTTPS, SVCB, TLSA, DNAME, PTR, LOC, URI at every name, NS at the top of the zone, NS and DS and the glue at a delegation")
+
+	if strings.Contains(got.stderr, "no usable reply") {
+		t.Errorf("a delegation gave no usable reply:\n%s", got.stderr)
+	}
+}
+
+func TestImportWithOneServerThatStopsAnsweringWritesNothingAboutIt(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	good := dnstest.Start(t, "example.test.", header+body, dnstest.Normal)
+	quitting := dnstest.Start(t, "example.test.", header+body, dnstest.DropLater)
+
+	got := execute(t, binary, "", importCmd, zoneName, wwwName, "--server", good.Addr.String(), "--server", quitting.Addr.String(), "--timeout", "500ms")
+	if got.code != 3 || strings.Contains(got.stdout, "www.example.test.\t") {
+		t.Errorf("outcome = %+v", got)
+	}
+}
+
+func TestTheWholeRunHasATimeLimit(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	slow := dnstest.Start(t, "example.test.", header+body, dnstest.Normal)
+
+	got := execute(t, binary, "", check, zoneFile(t, header+body), "--server", slow.Addr.String(), "--rate", "2", "--max-time", "1s")
+
+	if got.code != 3 || strings.Contains(got.stdout, "as they should be") {
+		t.Fatalf("outcome = %+v", got)
+	}
+
+	expect(t, "stderr", got.stderr, "the time for the whole run (--max-time) was used up")
+
+	expect(t, "stderr", got.stderr, "--max-time")
+}
+
+func TestSaysWhatItWillAskBeforeALargeRun(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	server := dnstest.Start(t, "example.test.", header+body, dnstest.Normal)
+	got := execute(t, binary, "", check, zoneFile(t, header+body), "--server", server.Addr.String(), "--rate", "2", "--max-time", "1s")
+
+	expect(t, "stderr", got.stderr, "questions for each of 1 servers, about")
+	expect(t, "stderr", got.stderr, "more than --max-time")
+}
+
+func TestNotAskedIsInTheOutput(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	got := execute(t, binary, "", append([]string{check, zoneFile(t, header+body), "--json"}, servers(t, header+body)...)...)
+
+	for _, want := range []string{`"not_asked"`, "names that are not in the file", `"parent_seen": false`, `"questions_per_server"`} {
+		expect(t, "stdout", got.stdout, want)
+	}
+}
+
+func TestAnErrorWithSeveralLinesKeepsThem(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	got := execute(t, binary, "", check, zoneFile(t, header+body), "--root", "127.0.0.1:1", "--timeout", "1s")
+
+	if strings.Contains(got.stderr, `\u{a}`) {
+		t.Errorf("a line break was written as text:\n%s", got.stderr)
+	}
+}
+
+func TestAZoneFileNamesItsZoneBySOA(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	path := filepath.Join(t.TempDir(), "db.other")
+	text := "$TTL 1h\nexample.test. IN SOA ns1 host 1 3600 600 86400 300\nns1.example.test. A 127.0.0.1\nexample.test. NS ns1.example.test.\n"
+
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := execute(t, binary, "", append([]string{check, path, ignoreFlag, "ns1"}, servers(t, header+body)...)...)
+	expect(t, "stdout", got.stdout, "example.test: asked")
 }

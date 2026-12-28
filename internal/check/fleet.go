@@ -17,6 +17,7 @@ import (
 
 	"github.com/umpty/zonewant/internal/discover"
 	"github.com/umpty/zonewant/internal/dnsio"
+	"github.com/umpty/zonewant/internal/dnsname"
 	"github.com/umpty/zonewant/internal/rdata"
 )
 
@@ -91,6 +92,8 @@ type Answer struct {
 	// NoName is set when the server said that the name does not exist.
 	NoName bool
 	Items  map[string]Item
+	// Glue holds the addresses that a referral gives for its name servers.
+	Glue map[string]Item
 }
 
 // Base says where to ask.
@@ -108,6 +111,9 @@ type Base struct {
 	// Progress, when set, is called once a second while questions are asked,
 	// with the number of questions answered and the number to ask.
 	Progress func(done, total int)
+	// Announce, when set, is called once before the questions are asked, with
+	// the number of questions for each server and the number of servers.
+	Announce func(questions, servers int)
 }
 
 // Fleet is the set of servers of one zone.
@@ -122,6 +128,9 @@ type Fleet struct {
 	InterceptedBy string
 	// Unreached names servers that could not be asked at all, with the reason.
 	Unreached []string
+	// Glue lists the name servers whose addresses at the parent differ from
+	// the addresses in the zone itself.
+	Glue []GlueDifference
 
 	base Base
 }
@@ -129,7 +138,7 @@ type Fleet struct {
 // Gather finds the name servers of the zone and asks each of them for the top
 // of the zone.
 func Gather(ctx context.Context, base *Base) (*Fleet, error) {
-	fleet := &Fleet{Origin: dns.CanonicalName(base.Origin), base: *base, Explicit: len(base.Servers) > 0, Family: base.Family}
+	fleet := &Fleet{Origin: dnsname.Canon(base.Origin), base: *base, Explicit: len(base.Servers) > 0, Family: base.Family}
 
 	if err := fleet.find(ctx); err != nil {
 		return fleet, err
@@ -167,23 +176,22 @@ func (fleet *Fleet) find(ctx context.Context) error {
 
 	fleet.Delegation = delegation
 
-	return fleet.addHosts(ctx, delegation.Hosts, true)
+	return fleet.addHosts(ctx, delegation.Hosts, delegation.Known)
 }
 
+// GlueDifference is a name server that the parent gives other addresses for
+// than the zone itself does.
+type GlueDifference struct {
+	Host string
+	Glue []netip.Addr
+	Zone []netip.Addr
+}
+
+// addHosts adds every address of every host: the ones the parent gave as glue
+// and the ones that the zone itself gives, and notes where they differ.
 func (fleet *Fleet) addHosts(ctx context.Context, hosts []discover.Host, parent bool) error {
-	filled, err := fleet.base.Resolver.Fill(ctx, hosts)
-	if err != nil {
-		fleet.Unreached = append(fleet.Unreached, firstLine(err))
-	}
-
-	for _, host := range filled {
-		for _, addr := range host.Addrs {
-			fleet.add(host.Name, netip.AddrPortFrom(addr, dnsPort), parent)
-		}
-
-		if len(host.Addrs) == 0 && err == nil {
-			fleet.Unreached = append(fleet.Unreached, host.Name+": no address")
-		}
+	for _, host := range hosts {
+		fleet.addHost(ctx, host, parent)
 	}
 
 	if len(fleet.Servers) > maxServers {
@@ -191,6 +199,47 @@ func (fleet *Fleet) addHosts(ctx context.Context, hosts []discover.Host, parent 
 	}
 
 	return nil
+}
+
+func (fleet *Fleet) addHost(ctx context.Context, host discover.Host, parent bool) {
+	own, err := fleet.base.Resolver.Addrs(ctx, host.Name)
+	if err != nil {
+		fleet.Unreached = append(fleet.Unreached, host.Name+": "+firstLine(err))
+	}
+
+	all := slices.Clone(host.Addrs)
+
+	for _, addr := range own {
+		if !slices.Contains(all, addr) {
+			all = append(all, addr)
+		}
+	}
+
+	for _, addr := range all {
+		fleet.add(host.Name, netip.AddrPortFrom(addr, dnsPort), parent)
+	}
+
+	if len(all) == 0 && err == nil {
+		fleet.Unreached = append(fleet.Unreached, host.Name+": no address")
+	}
+
+	if err == nil && len(host.Addrs) > 0 && !sameAddrs(host.Addrs, own) {
+		fleet.Glue = append(fleet.Glue, GlueDifference{Host: host.Name, Glue: host.Addrs, Zone: own})
+	}
+}
+
+func sameAddrs(a, b []netip.Addr) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for _, addr := range a {
+		if !slices.Contains(b, addr) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func firstLine(err error) string {
@@ -213,7 +262,7 @@ func (fleet *Fleet) add(host string, addr netip.AddrPort, parent bool) {
 	}
 
 	fleet.Servers = append(fleet.Servers, &Server{
-		Label: host + " " + addr.Addr().String(), Host: host, Addr: addr, InParent: parent, InZone: !parent,
+		Label: strings.TrimSuffix(host, ".") + " " + addr.Addr().String(), Host: host, Addr: addr, InParent: parent, InZone: !parent,
 	})
 }
 
@@ -325,7 +374,7 @@ func (fleet *Fleet) probeOne(ctx context.Context, server *Server) {
 
 	for _, item := range names.Items {
 		if ns, ok := item.RR.(*dns.NS); ok {
-			server.NS = append(server.NS, dns.CanonicalName(ns.Ns))
+			server.NS = append(server.NS, dnsname.Canon(ns.Ns))
 		}
 	}
 
@@ -397,6 +446,10 @@ func (fleet *Fleet) AskAll(ctx context.Context, questions []Question) map[*Serve
 		guard sync.Mutex
 		done  atomic.Int64
 	)
+
+	if fleet.base.Announce != nil {
+		fleet.base.Announce(len(questions), len(live))
+	}
 
 	stop := fleet.report(&done, len(live)*len(questions))
 	defer stop()
@@ -489,7 +542,9 @@ func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Questio
 
 	reply, err := fleet.base.Client.Ask(ctx, server.Addr, question.Name, question.Type, false)
 	if err != nil {
-		server.failures.Add(1)
+		if !errors.Is(err, dnsio.ErrBadReply) {
+			server.failures.Add(1)
+		}
 
 		reason := reasonOf(err, server.Addr)
 		server.note(reason)
@@ -551,7 +606,7 @@ func reasonOf(err error, addr netip.AddrPort) string {
 }
 
 func interpret(reply *dns.Msg, origin string, question Question) *Answer {
-	name := dns.CanonicalName(question.Name)
+	name := dnsname.Canon(question.Name)
 
 	switch reply.Rcode {
 	case dns.RcodeRefused:
@@ -577,6 +632,7 @@ func notAuthoritative(reply *dns.Msg, name string, kind uint16, origin string) *
 			if kind == dns.TypeNS && cut == name && name != origin {
 				answer := &Answer{Items: map[string]Item{}}
 				collect(answer, reply.Ns, name, kind)
+				answer.Glue = glueOf(reply, answer)
 
 				return answer
 			}
@@ -591,10 +647,37 @@ func notAuthoritative(reply *dns.Msg, name string, kind uint16, origin string) *
 	}
 }
 
+// glueOf collects the addresses that the reply gives for the name servers that
+// the answer holds.
+func glueOf(reply *dns.Msg, answer *Answer) map[string]Item {
+	targets := map[string]bool{}
+
+	for _, item := range answer.Items {
+		if ns, ok := item.RR.(*dns.NS); ok {
+			targets[dnsname.Canon(ns.Ns)] = true
+		}
+	}
+
+	glue := map[string]Item{}
+
+	for _, rr := range reply.Extra {
+		kind := rr.Header().Rrtype
+		if (kind != dns.TypeA && kind != dns.TypeAAAA) || !targets[dnsname.Canon(rr.Header().Name)] {
+			continue
+		}
+
+		if value, err := rdata.Normalize(rr); err == nil {
+			glue[dnsname.Canon(rr.Header().Name)+" "+value.Key] = Item{Value: value, TTL: rr.Header().Ttl, RR: rr}
+		}
+	}
+
+	return glue
+}
+
 func cutOf(reply *dns.Msg, name string) string {
 	for _, rr := range reply.Ns {
-		if ns, ok := rr.(*dns.NS); ok && dns.IsSubDomain(dns.CanonicalName(ns.Hdr.Name), name) {
-			return dns.CanonicalName(ns.Hdr.Name)
+		if ns, ok := rr.(*dns.NS); ok && dns.IsSubDomain(dnsname.Canon(ns.Hdr.Name), name) {
+			return dnsname.Canon(ns.Hdr.Name)
 		}
 	}
 
@@ -604,7 +687,7 @@ func cutOf(reply *dns.Msg, name string) string {
 func collect(answer *Answer, records []dns.RR, name string, kind uint16) {
 	for _, rr := range records {
 		header := rr.Header()
-		if header.Rrtype != kind || dns.CanonicalName(header.Name) != name {
+		if header.Rrtype != kind || dnsname.Canon(header.Name) != name {
 			continue
 		}
 

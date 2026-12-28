@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/umpty/zonewant/internal/check"
 	"github.com/umpty/zonewant/internal/discover"
@@ -31,7 +32,10 @@ const (
 	ExitUnchecked = 3
 )
 
-const maxRulesBytes = 1 << 20
+const (
+	maxRulesBytes = 1 << 20
+	announceAfter = 10 * time.Second
+)
 
 // Streams are the files the program reads and writes.
 type Streams struct {
@@ -92,7 +96,7 @@ func fail(streams Streams, err error) int {
 	case errors.Is(err, errUsage):
 		return usageError(streams, err.Error())
 	default:
-		streams.sayf("zonewant: %s", render.Safe(err.Error()))
+		streams.sayf("zonewant: %s", render.SafeLines(err.Error()))
 
 		return ExitUnchecked
 	}
@@ -192,6 +196,7 @@ func base(settings *options) (check.Base, error) {
 
 	return check.Base{
 		Progress: settings.progress,
+		Announce: settings.announce,
 		Client:   client,
 		Resolver: &discover.Resolver{Client: client, Roots: roots, Family: family(settings)},
 		Servers:  servers,
@@ -247,6 +252,11 @@ func runCheck(ctx context.Context, arguments []string, streams Streams) int {
 	if len(positional) != 1 {
 		return usageError(streams, "check takes one zone file")
 	}
+
+	ctx, cancel := withLimit(ctx, settings)
+	defer cancel()
+
+	settings.announce = announce(streams, settings)
 
 	var wipe func()
 
@@ -347,6 +357,35 @@ func report(streams Streams, settings *options, result *check.Result) int {
 	return exitCode(result.Verdict)
 }
 
+func withLimit(ctx context.Context, settings *options) (context.Context, context.CancelFunc) {
+	if settings.maxTime <= 0 {
+		return ctx, func() {}
+	}
+
+	return context.WithTimeout(ctx, settings.maxTime)
+}
+
+// announce says how many questions are coming and how long they take at the
+// pace that was asked, when that is long.
+func announce(streams Streams, settings *options) func(questions, servers int) {
+	return func(questions, servers int) {
+		if settings.rate <= 0 {
+			return
+		}
+
+		estimate := time.Duration(questions) * time.Second / time.Duration(settings.rate)
+		if estimate < announceAfter {
+			return
+		}
+
+		streams.sayf("zonewant: %d questions for each of %d servers, about %s at %d a second", questions, servers, estimate.Round(time.Second), settings.rate)
+
+		if settings.maxTime > 0 && estimate > settings.maxTime {
+			streams.sayf("zonewant: that is more than --max-time %s: the run will stop before it is done, and nothing is compared. Raise --max-time or --rate", settings.maxTime)
+		}
+	}
+}
+
 func exitCode(verdict check.Verdict) int {
 	switch verdict {
 	case check.Equal:
@@ -364,6 +403,10 @@ func explain(streams Streams, err error) int {
 	switch {
 	case errors.Is(err, discover.ErrIntercepted):
 		streams.sayf("zonewant: no verdict: this network answers DNS questions in the place of the name servers, so the name servers of the zone could not be found: %s", render.Safe(err.Error()))
+
+		return ExitUnchecked
+	case errors.Is(err, context.DeadlineExceeded):
+		streams.sayf("zonewant: stopped: the time for the whole run (--max-time) was used up, nothing is compared")
 
 		return ExitUnchecked
 	case errors.Is(err, context.Canceled):

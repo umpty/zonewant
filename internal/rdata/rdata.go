@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/miekg/dns"
+
+	"github.com/umpty/zonewant/internal/dnsname"
 )
 
 const (
@@ -115,18 +117,21 @@ func sortParameters(values []dns.SVCBKeyValue) {
 }
 
 func lowerNames(rr dns.RR) {
-	value := reflect.ValueOf(rr).Elem()
+	lowerStruct(reflect.ValueOf(rr).Elem())
+}
+
+func lowerStruct(value reflect.Value) {
 	kind := value.Type()
 
 	for index := range kind.NumField() {
-		tag := kind.Field(index).Tag.Get("dns")
-		if tag != "domain-name" && tag != "cdomain-name" {
-			continue
-		}
-
 		field := value.Field(index)
-		if field.Kind() == reflect.String && field.CanSet() {
-			field.SetString(dns.CanonicalName(field.String()))
+		tag := kind.Field(index).Tag.Get("dns")
+
+		switch {
+		case kind.Field(index).Anonymous && field.Kind() == reflect.Struct:
+			lowerStruct(field)
+		case (tag == "domain-name" || tag == "cdomain-name") && field.Kind() == reflect.String && field.CanSet():
+			field.SetString(dnsname.Canon(field.String()))
 		}
 	}
 }
