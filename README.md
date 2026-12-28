@@ -53,7 +53,7 @@ The zone is the owner of the SOA record in the file, or else its `$ORIGIN`, or e
 | 0 | Every name server answered every question, and everything is as the file says |
 | 1 | Something differs, or a name server does not serve the zone |
 | 2 | Wrong usage |
-| 3 | Something could not be checked: a name server was silent, refused, failed or is a cache, or the network answers in the place of the name servers, or the file could not be read |
+| 3 | Something could not be checked: a name server was silent, refused, failed (also for one type at one name) or is a cache, or the network answers in the place of the name servers, or the file could not be read |
 
 Exit code 1 wins over 3: when something differs and a server was not reached, both are in the output. The words "as they should be" are only used for records that every name server of the zone was asked and answered.
 
@@ -86,7 +86,7 @@ The tool keeps one list of what it asks, and "as they should be" is only said ab
 | Left out | SOA, DNSSEC records (RRSIG, NSEC, NSEC3, NSEC3PARAM, DNSKEY, CDS, CDNSKEY and a DS at the top), records below a delegation (glue), and what the rules leave out. The output counts them |
 | The parent | When the servers of the zone also hold the parent zone, what the parent says cannot be seen. The output says so, and `parent_seen` is false. It is never guessed |
 
-A name server that refuses a type that the file does not hold (it answers NOTIMP, REFUSED or SERVFAIL, or is silent) is named in a note, `not asked by this server`, and does not decide the result. A type that the file holds stays "not checked" on such a server.
+A failed answer is only left out of the result when all three hold: the type is an unusual one (SRV, SSHFP, NAPTR, HTTPS, SVCB, TLSA, DNAME, PTR, LOC, URI) that the file does not hold, the server gave no usable answer for that type at any name, and no other server has a record of that type at a name where this one failed. The server is then named in a note, `not asked by this server`. Every other failure, such as one SERVFAIL for AAAA or DS, or one failure for SRV while other names answered, is "not checked" (exit code 3). A server that gives no answer for an unusual type at the first three names is not asked that type any more, and the note says so: a silent type costs at most about 10 s with the defaults, however many names there are.
 
 A file that lists no NS record at the top still gets the name servers asked: the NS records that the servers have are extra, unless a rule leaves them out (`--ignore '@ NS'`).
 
@@ -115,7 +115,7 @@ One rule per line:
 zonewant import example.test www mail _dmarc > example.test.zone
 ```
 
-writes a zone file from what the name servers answer for the names (and the top of the zone, and the name servers in the zone), and `zonewant check` on it finds no difference. It asks every type that `check` asks, and says so on stderr. At a delegation it asks NS and DS and writes the glue that the parent gives, and leaves the names below it alone. A record that the servers disagree on is left out and named on stderr, with exit code 1. `import` writes TXT values in full, so keep the file private. `--names-file` reads the names from a file.
+writes a zone file from what the name servers answer for the names (and the top of the zone, and the name servers in the zone), and `zonewant check` on it finds no difference. It asks every type that `check` asks, and says so on stderr. At a delegation it asks NS and DS and writes the glue that the parent gives, or, when the server also holds the delegated zone, the addresses from its answer or from the child zone, and leaves the names below it alone. A name server inside a delegation that no address is known for is named on stderr, with exit code 1: the file could not be loaded without it. A record that the servers disagree on is left out and named on stderr, with exit code 1. `import` writes TXT values in full, so keep the file private. `--names-file` reads the names from a file.
 
 ### Options
 

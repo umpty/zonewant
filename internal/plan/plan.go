@@ -31,3 +31,16 @@ func Estimate(questions, rate, workers int, slowest time.Duration) time.Duration
 func Fits(estimate, limit time.Duration) bool {
 	return limit <= 0 || estimate <= limit
 }
+
+// SilentType returns the most that a type costs that a server does not answer
+// for: the questions that are open and the first few names each wait for the
+// tries over UDP and the one over TCP, and then the type is not asked any more.
+func SilentType(timeout time.Duration, workers, giveUp, tries int) time.Duration {
+	if workers <= 0 {
+		return 0
+	}
+
+	waits := time.Duration(tries+1) * timeout
+
+	return time.Duration(giveUp+workers) * waits / time.Duration(workers)
+}

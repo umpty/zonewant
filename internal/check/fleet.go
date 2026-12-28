@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -25,6 +24,8 @@ import (
 const (
 	defaultParallel = 4
 	deadAfter       = 3
+	giveUpAfter     = 3
+	udpTries        = 2
 	maxServers      = 32
 	rounds          = 3
 	dnsPort         = 53
@@ -64,14 +65,15 @@ type Server struct {
 	// NS holds the names this server gives for the top of the zone.
 	NS []string
 
-	failures atomic.Int32
-	pace     pacer
-	mutex    sync.Mutex
-	asked    int
-	missed   int
-	firstErr string
-	skipped  map[uint16]string
-	slowest  time.Duration
+	failures   atomic.Int32
+	pace       pacer
+	mutex      sync.Mutex
+	asked      int
+	missed     int
+	firstErr   string
+	types      map[uint16]*typeCount
+	stopReason map[uint16]string
+	slowest    time.Duration
 }
 
 // Question is one name and type that is asked.
@@ -131,10 +133,6 @@ type Fleet struct {
 	Intercepted bool
 	// InterceptedBy says what showed it.
 	InterceptedBy string
-	// optional holds the types that the file does not hold: a server that does
-	// not give them is named, and does not decide the result.
-	optional map[uint16]bool
-
 	// Unreached names servers that could not be asked at all, with the reason.
 	Unreached []string
 	// Glue lists the name servers whose addresses at the parent differ from
@@ -142,11 +140,6 @@ type Fleet struct {
 	Glue []GlueDifference
 
 	base Base
-}
-
-// SetOptional says which types are not in the file.
-func (fleet *Fleet) SetOptional(types map[uint16]bool) {
-	fleet.optional = types
 }
 
 // Gather finds the name servers of the zone and asks each of them for the top
@@ -570,6 +563,13 @@ func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Questio
 		return &Answer{Problem: "not asked: the server stopped answering", Status: NoAnswer}
 	}
 
+	if server.stopped(question.Type) {
+		reason := "not asked: this server gave no answer for " + dns.TypeToString[question.Type] + " at the first names"
+		server.note(question, reason)
+
+		return &Answer{Problem: reason, Status: NoAnswer}
+	}
+
 	if err := server.pace.wait(ctx, fleet.base.Rate); err != nil {
 		return &Answer{Problem: "stopped", Status: NoAnswer}
 	}
@@ -586,22 +586,18 @@ func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Questio
 		server.timed(time.Since(started))
 	}
 
-	fleet.account(server, question, answer, err)
+	account(server, question, answer, err)
 
 	return answer
 }
 
-// account counts the answer. A problem with a type that the file does not hold
-// is not held against the server: it is named, as a type that this server does
-// not give.
-func (fleet *Fleet) account(server *Server, question Question, answer *Answer, err error) {
-	if answer.Problem != "" && fleet.optional[question.Type] && answer.Status != NotAuthoritative && !errors.Is(err, context.Canceled) {
-		server.skip(question.Type, answer.Problem)
+// account counts the answer. Silence for an unusual type is counted for the
+// type and not for the server: after a few names without any answer, the type
+// is not asked of that server any more.
+func account(server *Server, question Question, answer *Answer, err error) {
+	countType(server, question, answer, err)
 
-		return
-	}
-
-	if err != nil && !errors.Is(err, dnsio.ErrBadReply) {
+	if err != nil && !errors.Is(err, dnsio.ErrBadReply) && !Unusual(question.Type) {
 		server.failures.Add(1)
 	}
 
@@ -616,25 +612,92 @@ func (fleet *Fleet) account(server *Server, question Question, answer *Answer, e
 	}
 }
 
-func (server *Server) skip(kind uint16, reason string) {
-	server.mutex.Lock()
-	defer server.mutex.Unlock()
-
-	if server.skipped == nil {
-		server.skipped = map[uint16]string{}
-	}
-
-	if _, ok := server.skipped[kind]; !ok {
-		server.skipped[kind] = reason
+func countType(server *Server, question Question, answer *Answer, err error) {
+	switch {
+	case !Unusual(question.Type):
+	case answer.Problem == "":
+		server.answeredType(question.Type)
+	case !errors.Is(err, context.Canceled):
+		server.failedType(question.Type, answer.Problem)
 	}
 }
 
-// Skipped returns the types that the server did not give, with the reason.
-func (server *Server) Skipped() map[uint16]string {
+// Unusual tells whether a type is one that some providers do not answer.
+func Unusual(kind uint16) bool {
+	switch kind {
+	case dns.TypeSRV, dns.TypeSSHFP, dns.TypeNAPTR, dns.TypeHTTPS, dns.TypeSVCB, dns.TypeTLSA, dns.TypeDNAME, dns.TypePTR, dns.TypeLOC, dns.TypeURI:
+		return true
+	default:
+		return false
+	}
+}
+
+type typeCount struct{ failed, answered int }
+
+func (server *Server) failedType(kind uint16, reason string) {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
 
-	return maps.Clone(server.skipped)
+	if server.types == nil {
+		server.types = map[uint16]*typeCount{}
+	}
+
+	if server.types[kind] == nil {
+		server.types[kind] = &typeCount{}
+	}
+
+	server.types[kind].failed++
+
+	if server.stopReason == nil {
+		server.stopReason = map[uint16]string{}
+	}
+
+	if _, ok := server.stopReason[kind]; !ok {
+		server.stopReason[kind] = reason
+	}
+}
+
+func (server *Server) answeredType(kind uint16) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	if server.types == nil {
+		server.types = map[uint16]*typeCount{}
+	}
+
+	if server.types[kind] == nil {
+		server.types[kind] = &typeCount{}
+	}
+
+	server.types[kind].answered++
+}
+
+// stopped tells whether the type is not asked of this server any more: it gave
+// no answer for it at the first names, and none since.
+func (server *Server) stopped(kind uint16) bool {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	count := server.types[kind]
+
+	return count != nil && count.answered == 0 && count.failed >= giveUpAfter
+}
+
+// GivenUp returns the types that were not asked any more, with the reason of
+// the first failure.
+func (server *Server) GivenUp() map[uint16]string {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	out := map[uint16]string{}
+
+	for kind, count := range server.types {
+		if count.answered == 0 && count.failed >= giveUpAfter {
+			out[kind] = server.stopReason[kind]
+		}
+	}
+
+	return out
 }
 
 // timed keeps the longest time that a reply took.
@@ -703,6 +766,10 @@ func interpret(reply *dns.Msg, origin string, question Question) *Answer {
 
 	answer := &Answer{Items: map[string]Item{}, NoName: reply.Rcode == dns.RcodeNameError}
 	collect(answer, reply.Answer, name, question.Type)
+
+	if question.Type == dns.TypeNS {
+		answer.Glue = glueOf(reply, answer)
+	}
 
 	return answer
 }
@@ -782,3 +849,7 @@ func collect(answer *Answer, records []dns.RR, name string, kind uint16) {
 		answer.Items[value.Key] = Item{Value: value, TTL: header.Ttl, RR: rr}
 	}
 }
+
+// GiveUpAfter is the number of names after which a type that a server does not
+// answer for is not asked of it any more.
+func GiveUpAfter() int { return giveUpAfter }

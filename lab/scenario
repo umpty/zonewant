@@ -103,6 +103,7 @@ cat > deleg.zone <<ZONE
 @ NS ns1
 ns1 A 127.0.0.4
 www A 192.0.2.1
+in NS ns.in
 sub NS ns.sub
 sub DS 12345 13 2 49FD46E6C4B45C55D4AC3E3C9A5D3C7F4E3BD1B8D34B3B7A3E3F4A5B6C7D8E9F
 ns.sub A 192.0.2.99
@@ -160,7 +161,15 @@ nsd_instance() {
 
 nsd_instance root 127.0.0.2 . root.zone
 nsd_instance tld 127.0.0.3 test test.zone
-nsd_instance one 127.0.0.4 example.test good.zone fine.test fine.zone split.test split.zone glue.test glue.zone deleg.test deleg.zone
+cat > in.zone <<ZONE
+\$ORIGIN in.deleg.test.
+\$TTL 300
+@ SOA ns hostmaster 1 3600 600 86400 300
+@ NS ns
+ns A 127.0.0.77
+ns AAAA fd00::77
+ZONE
+nsd_instance one 127.0.0.4 in.deleg.test in.zone example.test good.zone fine.test fine.zone split.test split.zone glue.test glue.zone deleg.test deleg.zone
 nsd_instance glued 127.0.0.10 glue.test glue-old.zone
 nsd_instance stale 127.0.0.6 example.test stale.zone
 nsd_instance other 127.0.0.9 other.test good.zone
@@ -299,6 +308,12 @@ contains stdout "ns.sub.deleg.test.	300	IN	A	192.0.2.99"
 contains stdout "SSHFP"
 lacks stderr "no usable reply"
 if named-checkzone deleg.test deleg-imported.zone > /tmp/out/named 2>&1; then pass "BIND loads the imported delegation"; else fail "BIND refuses the imported delegation"; cat /tmp/out/named; fi
+
+expect "import of a delegation whose child the server holds" 0 import deleg.test in --root 127.0.0.2
+contains stdout "ns.in.deleg.test.	300	IN	A	127.0.0.77"
+contains stdout "fd00::77"
+cp /tmp/out/stdout in-imported.zone
+if named-checkzone deleg.test in-imported.zone > /tmp/out/named 2>&1; then pass "BIND loads the glue of the child"; else fail "BIND refuses the glue of the child"; cat /tmp/out/named; fi
 
 expect "json" 1 check example.test.zone --root 127.0.0.2 --json
 if ! jq -e '.result == "different" and (.servers | length) == 3 and (.findings | length) == 3 and (.records.differing >= 1)' /tmp/out/stdout > /dev/null; then
