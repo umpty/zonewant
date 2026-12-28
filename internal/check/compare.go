@@ -611,7 +611,7 @@ func (result *Result) answerProblems(server *Server, answers map[*Server]map[Que
 			names[index] = dns.TypeToString[kind]
 		}
 
-		note := fmt.Sprintf("%s: not asked by this server: %s (the first reason: %s)", server.Label, strings.Join(names, ", "), leftOut[kinds[0]])
+		note := fmt.Sprintf("%s: not answered by this server: %s (the first reason: %s)", server.Label, strings.Join(names, ", "), leftOut[kinds[0]])
 		if len(server.GivenUp()) > 0 {
 			note += "; the types that it gave no answer for at the first names were not asked at the other names"
 		}

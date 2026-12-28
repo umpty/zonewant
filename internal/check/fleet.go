@@ -617,7 +617,7 @@ func countType(server *Server, question Question, answer *Answer, err error) {
 	case !Unusual(question.Type):
 	case answer.Problem == "":
 		server.answeredType(question.Type)
-	case !errors.Is(err, context.Canceled):
+	case err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, dnsio.ErrBadReply):
 		server.failedType(question.Type, answer.Problem)
 	}
 }

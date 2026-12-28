@@ -58,7 +58,7 @@ type Server struct {
 	mutex     sync.Mutex
 	zones     sync.RWMutex
 	rejected  map[uint16]int
-	once      map[string]int
+	once      map[string]*countdown
 	delay     time.Duration
 	bare      bool
 	asked     []string
@@ -242,17 +242,25 @@ const Silent = -1
 // authority bit and with recursion available, as a cache does.
 const NoAuthority = -2
 
+type countdown struct{ rcode, times int }
+
 // FailOnce makes the server answer the next question for this name and type
 // with the response code, and the ones after it as usual.
 func (server *Server) FailOnce(name string, kind uint16, rcode int) {
+	server.FailTimes(name, kind, rcode, 1)
+}
+
+// FailTimes does the same for the next questions, so that a question that is
+// asked again over TCP fails again.
+func (server *Server) FailTimes(name string, kind uint16, rcode, times int) {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
 
 	if server.once == nil {
-		server.once = map[string]int{}
+		server.once = map[string]*countdown{}
 	}
 
-	server.once[dnsname.Canon(name)+" "+dns.TypeToString[kind]] = rcode
+	server.once[dnsname.Canon(name)+" "+dns.TypeToString[kind]] = &countdown{rcode: rcode, times: times}
 }
 
 func (server *Server) takeOnce(name string, kind uint16) (int, bool) {
@@ -260,10 +268,18 @@ func (server *Server) takeOnce(name string, kind uint16) (int, bool) {
 	defer server.mutex.Unlock()
 
 	key := name + " " + dns.TypeToString[kind]
-	rcode, ok := server.once[key]
-	delete(server.once, key)
 
-	return rcode, ok
+	left, ok := server.once[key]
+	if !ok {
+		return 0, false
+	}
+
+	left.times--
+	if left.times <= 0 {
+		delete(server.once, key)
+	}
+
+	return left.rcode, true
 }
 
 // Delay makes the server wait before it answers, as a far server does.

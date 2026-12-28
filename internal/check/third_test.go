@@ -178,3 +178,69 @@ func TestAnAnswerWithoutAuthorityForAnUnusualTypeIsNotLeftOut(t *testing.T) {
 		t.Errorf("verdict = %s, gaps = %v, notes = %v", result.Verdict, result.Gaps, result.Notes)
 	}
 }
+
+func TestARefusalIsNeverTheReasonToStopAsking(t *testing.T) {
+	t.Parallel()
+
+	text := header + names(41)
+	server := dnstest.Start(t, origin, text+"host30 HTTPS 1 . alpn=h2\n", dnstest.Normal)
+
+	server.FailOnce(origin, dns.TypeHTTPS, dns.RcodeServerFailure)
+
+	for _, index := range []int{0, 1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19} {
+		server.FailOnce(fmt.Sprintf("host%d.example.test.", index), dns.TypeHTTPS, dns.RcodeServerFailure)
+	}
+
+	result, err := check.Run(t.Context(), &check.Config{
+		Client:  &dnsio.Client{Timeout: 5 * time.Second, Tries: 1},
+		Servers: []netip.AddrPort{server.Addr},
+		Zone:    zone(t, text), Rules: rules.New(origin),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	found := false
+
+	for _, finding := range result.Findings {
+		found = found || finding.Name == "host30.example.test." && finding.Type == dns.TypeHTTPS
+	}
+
+	if !found || result.Verdict != check.Different {
+		t.Errorf("verdict = %s, the left-over at host30 was not found; notes = %v", result.Verdict, result.Notes)
+	}
+}
+
+func TestATypeThatWasAnsweredIsNotGivenUpOnWhenItGoesSilent(t *testing.T) {
+	t.Parallel()
+
+	text := header + names(30)
+	server := dnstest.Start(t, origin, text, dnstest.Normal)
+
+	for index := range 30 {
+		if index != 0 && index != 1 {
+			server.FailTimes(fmt.Sprintf("host%d.example.test.", index), dns.TypeLOC, dnstest.Silent, 2)
+		}
+	}
+
+	result, err := check.Run(t.Context(), &check.Config{
+		Client:  &dnsio.Client{Timeout: 300 * time.Millisecond, Tries: 1},
+		Servers: []netip.AddrPort{server.Addr},
+		Zone:    zone(t, text), Rules: rules.New(origin),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	asked := 0
+
+	for _, question := range server.Asked() {
+		if strings.HasSuffix(question, " LOC") {
+			asked++
+		}
+	}
+
+	if result.Verdict != check.NotChecked || !strings.Contains(gapsOf(result), "LOC") || asked < 30 {
+		t.Errorf("verdict = %s, gaps = %v, %d questions for LOC: it was given up on", result.Verdict, result.Gaps, asked)
+	}
+}
