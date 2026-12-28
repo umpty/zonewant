@@ -1,0 +1,52 @@
+set -uo pipefail
+
+mkdir -p /srv /tmp/out
+cd /srv
+
+count=${COUNT:-500}
+
+{
+  echo '$ORIGIN big.test.'
+  echo '$TTL 300'
+  echo '@ SOA ns1 hostmaster 1 3600 600 86400 300'
+  echo '@ NS ns1'
+  echo '@ NS ns2'
+  echo 'ns1 A 127.0.0.4'
+  echo 'ns2 A 127.0.0.5'
+  for i in $(seq 1 "$count"); do
+    echo "host$i A 192.0.2.$((i % 250 + 1))"
+    echo "host$i AAAA 2001:db8::$i"
+    echo "host$i TXT \"v=spf1 ip4:192.0.2.$((i % 250 + 1)) -all\""
+  done
+} > big.zone
+
+for pair in "one 127.0.0.4" "two 127.0.0.5"; do
+  set -- $pair
+  mkdir -p "/srv/$1"
+  printf 'server:\n  ip-address: %s\n  port: 53\n  do-ip6: no\n  zonesdir: "/srv"\n  database: ""\n  pidfile: "/srv/%s/pid"\n  username: ""\nremote-control:\n  control-enable: no\nzone:\n  name: "big.test"\n  zonefile: "big.zone"\n' "$2" "$1" > "/srv/$1/nsd.conf"
+  nsd -c "/srv/$1/nsd.conf" -d > "/srv/$1/log" 2>&1 &
+done
+
+for _ in $(seq 1 100); do
+  dig +time=1 +tries=1 +norec +noall +comments @127.0.0.5 big.test SOA 2> /dev/null | grep -q 'status: NOERROR' && break
+  sleep 0.2
+done
+
+echo "records: $((count * 3)) in the file, names: $count, servers: 2, load: $(cut -d' ' -f1-3 /proc/loadavg)"
+for round in 1 2 3; do
+  /usr/bin/time -f "check: %e s, peak memory %M KB" zonewant check big.zone --server 127.0.0.4 --server 127.0.0.5 --quiet > /tmp/out/stdout 2> /tmp/out/stderr
+  tail -1 /tmp/out/stderr
+done
+head -3 /tmp/out/stdout
+
+for round in 1 2 3; do
+  /usr/bin/time -f "check without a limit: %e s, peak memory %M KB" zonewant check big.zone --server 127.0.0.4 --server 127.0.0.5 --quiet --rate 0 > /tmp/out/stdout 2> /tmp/out/stderr
+  tail -1 /tmp/out/stderr
+done
+
+for round in 1 2 3; do
+  /usr/bin/time -f "import of 200 names: %e s, peak memory %M KB" zonewant import big.test $(seq -f 'host%g' 1 200) --server 127.0.0.4 --server 127.0.0.5 > /tmp/out/zone 2> /tmp/out/stderr
+  tail -1 /tmp/out/stderr
+done
+
+pkill nsd > /dev/null 2>&1 || true

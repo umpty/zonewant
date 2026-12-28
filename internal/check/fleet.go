@@ -1,0 +1,575 @@
+// Package check asks every name server of a zone and compares the answers
+// with the records that are wanted.
+package check
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/miekg/dns"
+
+	"github.com/umpty/zonewant/internal/discover"
+	"github.com/umpty/zonewant/internal/dnsio"
+	"github.com/umpty/zonewant/internal/rdata"
+)
+
+const (
+	defaultParallel = 4
+	deadAfter       = 3
+	maxServers      = 32
+	rounds          = 3
+	dnsPort         = 53
+)
+
+// Errors that stop the work before there is anything to compare.
+var (
+	ErrNoServers = errors.New("no name server could be asked")
+	ErrTooMany   = errors.New("the zone has too many name servers")
+)
+
+// Status tells what a name server did when it was asked.
+type Status string
+
+// The statuses of a server.
+const (
+	Answered         Status = "answered"
+	Lame             Status = "does not serve the zone"
+	NoAnswer         Status = "no answer"
+	NotAuthoritative Status = "not authoritative"
+	Failed           Status = "failed"
+)
+
+// Server is one address of one name server.
+type Server struct {
+	Label     string
+	Host      string
+	Addr      netip.AddrPort
+	InParent  bool
+	InZone    bool
+	Status    Status
+	Reason    string
+	Serial    uint32
+	HasSerial bool
+	// SOA is the start of authority record the server gave.
+	SOA *dns.SOA
+	// NS holds the names this server gives for the top of the zone.
+	NS []string
+
+	failures atomic.Int32
+	pace     pacer
+	mutex    sync.Mutex
+	asked    int
+	missed   int
+	firstErr string
+}
+
+// Question is one name and type that is asked.
+type Question struct {
+	Name string
+	Type uint16
+}
+
+// Item is one record of an answer.
+type Item struct {
+	Value rdata.Value
+	TTL   uint32
+	RR    dns.RR
+}
+
+// Answer is what one server said to one question.
+type Answer struct {
+	// Problem is empty when the reply can be used.
+	Problem string
+	Status  Status
+	// NoName is set when the server said that the name does not exist.
+	NoName bool
+	Items  map[string]Item
+}
+
+// Base says where to ask.
+type Base struct {
+	Origin    string
+	Client    *dnsio.Client
+	Resolver  *discover.Resolver
+	Servers   []netip.AddrPort
+	Family    discover.Family
+	Canary    netip.AddrPort
+	PerServer int
+	// Rate is the number of questions a second that one server gets. Zero
+	// means no limit.
+	Rate int
+}
+
+// Fleet is the set of servers of one zone.
+type Fleet struct {
+	Origin      string
+	Servers     []*Server
+	Delegation  discover.Delegation
+	Explicit    bool
+	Intercepted bool
+	// InterceptedBy says what showed it.
+	InterceptedBy string
+	// Unreached names servers that could not be asked at all, with the reason.
+	Unreached []string
+
+	base Base
+}
+
+// Gather finds the name servers of the zone and asks each of them for the top
+// of the zone.
+func Gather(ctx context.Context, base *Base) (*Fleet, error) {
+	fleet := &Fleet{Origin: dns.CanonicalName(base.Origin), base: *base, Explicit: len(base.Servers) > 0}
+
+	if err := fleet.find(ctx); err != nil {
+		return fleet, err
+	}
+
+	canary := startCanary(ctx, base, fleet.Servers)
+
+	fleet.probe(ctx)
+	canary.wait(fleet)
+
+	if err := ctx.Err(); err != nil {
+		return fleet, fmt.Errorf("stopped: %w", err)
+	}
+
+	fleet.judgeInterception()
+
+	return fleet, nil
+}
+
+func (fleet *Fleet) find(ctx context.Context) error {
+	if fleet.Explicit {
+		for _, addr := range fleet.base.Servers {
+			fleet.Servers = append(fleet.Servers, &Server{Label: addr.String(), Addr: addr})
+		}
+
+		return nil
+	}
+
+	delegation, err := fleet.base.Resolver.Delegation(ctx, fleet.Origin)
+	if err != nil {
+		return fmt.Errorf("find the name servers of %s: %w", fleet.Origin, err)
+	}
+
+	fleet.Delegation = delegation
+
+	return fleet.addHosts(ctx, delegation.Hosts, true)
+}
+
+func (fleet *Fleet) addHosts(ctx context.Context, hosts []discover.Host, parent bool) error {
+	filled, err := fleet.base.Resolver.Fill(ctx, hosts)
+	if err != nil {
+		fleet.Unreached = append(fleet.Unreached, firstLine(err))
+	}
+
+	for _, host := range filled {
+		for _, addr := range host.Addrs {
+			fleet.add(host.Name, netip.AddrPortFrom(addr, dnsPort), parent)
+		}
+
+		if len(host.Addrs) == 0 && err == nil {
+			fleet.Unreached = append(fleet.Unreached, host.Name+": no address")
+		}
+	}
+
+	if len(fleet.Servers) > maxServers {
+		return fmt.Errorf("%w: more than %d addresses", ErrTooMany, maxServers)
+	}
+
+	return nil
+}
+
+func firstLine(err error) string {
+	text := err.Error()
+	if line, _, found := strings.Cut(text, "\n"); found {
+		return line
+	}
+
+	return text
+}
+
+func (fleet *Fleet) add(host string, addr netip.AddrPort, parent bool) {
+	for _, known := range fleet.Servers {
+		if known.Addr == addr {
+			known.InParent = known.InParent || parent
+			known.InZone = known.InZone || !parent
+
+			return
+		}
+	}
+
+	fleet.Servers = append(fleet.Servers, &Server{
+		Label: host + " " + addr.Addr().String(), Host: host, Addr: addr, InParent: parent, InZone: !parent,
+	})
+}
+
+func (fleet *Fleet) probe(ctx context.Context) {
+	done := 0
+
+	for range rounds {
+		fresh := fleet.Servers[done:]
+		done = len(fleet.Servers)
+
+		var group sync.WaitGroup
+
+		for _, server := range fresh {
+			group.Go(func() { fleet.probeOne(ctx, server) })
+		}
+
+		group.Wait()
+
+		if fleet.Explicit || ctx.Err() != nil || !fleet.follow(ctx) {
+			break
+		}
+	}
+
+	fleet.markListed()
+	fleet.label()
+}
+
+// markListed sets InZone for every server that a server of the zone names.
+func (fleet *Fleet) markListed() {
+	listed := map[string]bool{}
+
+	for _, server := range fleet.Servers {
+		for _, name := range server.NS {
+			listed[name] = true
+		}
+	}
+
+	for _, server := range fleet.Servers {
+		server.InZone = server.InZone || listed[server.Host]
+	}
+}
+
+func (fleet *Fleet) follow(ctx context.Context) bool {
+	var hosts []discover.Host
+
+	known := map[string]bool{}
+	for _, server := range fleet.Servers {
+		known[server.Host] = true
+	}
+
+	for _, server := range fleet.Servers {
+		for _, name := range server.NS {
+			if !known[name] {
+				known[name] = true
+				hosts = append(hosts, discover.Host{Name: name})
+			}
+		}
+	}
+
+	if len(hosts) == 0 {
+		return false
+	}
+
+	before := len(fleet.Servers)
+
+	if err := fleet.addHosts(ctx, hosts, false); err != nil {
+		fleet.Unreached = append(fleet.Unreached, err.Error())
+	}
+
+	return len(fleet.Servers) > before
+}
+
+func (fleet *Fleet) label() {
+	count := map[string]int{}
+	for _, server := range fleet.Servers {
+		count[server.Host]++
+	}
+
+	for _, server := range fleet.Servers {
+		if server.Host != "" && count[server.Host] == 1 {
+			server.Label = strings.TrimSuffix(server.Host, ".")
+		}
+	}
+}
+
+func (fleet *Fleet) probeOne(ctx context.Context, server *Server) {
+	answer := fleet.askOne(ctx, server, Question{Name: fleet.Origin, Type: dns.TypeSOA})
+	if answer.Problem != "" {
+		server.Status, server.Reason = answer.Status, answer.Problem
+
+		return
+	}
+
+	soa := soaOf(answer)
+	if soa == nil {
+		server.Status, server.Reason = Lame, "is authoritative but has no zone "+strings.TrimSuffix(fleet.Origin, ".")
+
+		return
+	}
+
+	server.Status, server.Serial, server.HasSerial, server.SOA = Answered, soa.Serial, true, soa
+
+	names := fleet.askOne(ctx, server, Question{Name: fleet.Origin, Type: dns.TypeNS})
+	if names.Problem != "" {
+		server.Status, server.Reason = names.Status, names.Problem
+
+		return
+	}
+
+	for _, item := range names.Items {
+		if ns, ok := item.RR.(*dns.NS); ok {
+			server.NS = append(server.NS, dns.CanonicalName(ns.Ns))
+		}
+	}
+
+	slices.Sort(server.NS)
+}
+
+func soaOf(answer *Answer) *dns.SOA {
+	for _, item := range answer.Items {
+		if soa, ok := item.RR.(*dns.SOA); ok {
+			return soa
+		}
+	}
+
+	return nil
+}
+
+// Live returns the servers that answered for the zone.
+func (fleet *Fleet) Live() []*Server {
+	var live []*Server
+
+	for _, server := range fleet.Servers {
+		if server.Status == Answered {
+			live = append(live, server)
+		}
+	}
+
+	return live
+}
+
+// Complete tells whether every server that was found answered for the zone, or
+// was found not to serve it.
+func (fleet *Fleet) Complete() bool {
+	if len(fleet.Unreached) > 0 {
+		return false
+	}
+
+	for _, server := range fleet.Servers {
+		if server.Status != Answered && server.Status != Lame {
+			return false
+		}
+	}
+
+	return len(fleet.Servers) > 0
+}
+
+func (fleet *Fleet) judgeInterception() {
+	if len(fleet.Servers) == 0 {
+		return
+	}
+
+	for _, server := range fleet.Servers {
+		if server.Status != NotAuthoritative {
+			return
+		}
+	}
+
+	fleet.Intercepted = true
+	fleet.InterceptedBy = "every server that was asked answers without the authority bit: they are caches, or this network answers DNS questions in their place"
+}
+
+// AskAll puts every question to every server that answered for the zone, a few at
+// a time, and returns what each said.
+func (fleet *Fleet) AskAll(ctx context.Context, questions []Question) map[*Server]map[Question]*Answer {
+	result := map[*Server]map[Question]*Answer{}
+	live := fleet.Live()
+
+	var (
+		group sync.WaitGroup
+		guard sync.Mutex
+	)
+
+	for _, server := range live {
+		result[server] = map[Question]*Answer{}
+	}
+
+	for _, server := range live {
+		tasks := make(chan Question)
+		found := result[server]
+
+		workers := fleet.base.PerServer
+		if workers <= 0 {
+			workers = defaultParallel
+		}
+
+		for range workers {
+			group.Go(func() {
+				for question := range tasks {
+					answer := fleet.askOne(ctx, server, question)
+
+					guard.Lock()
+					found[question] = answer
+					guard.Unlock()
+				}
+			})
+		}
+
+		group.Go(func() {
+			defer close(tasks)
+
+			for _, question := range questions {
+				select {
+				case tasks <- question:
+				case <-ctx.Done():
+					return
+				}
+			}
+		})
+	}
+
+	group.Wait()
+
+	return result
+}
+
+func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Question) *Answer {
+	if server.failures.Load() >= deadAfter {
+		server.note("not asked: the server stopped answering")
+
+		return &Answer{Problem: "not asked: the server stopped answering", Status: NoAnswer}
+	}
+
+	if err := server.pace.wait(ctx, fleet.base.Rate); err != nil {
+		return &Answer{Problem: "stopped", Status: NoAnswer}
+	}
+
+	reply, err := fleet.base.Client.Ask(ctx, server.Addr, question.Name, question.Type, false)
+	if err != nil {
+		server.failures.Add(1)
+
+		reason := reasonOf(err)
+		server.note(reason)
+
+		return &Answer{Problem: reason, Status: NoAnswer}
+	}
+
+	server.failures.Store(0)
+
+	answer := interpret(reply, fleet.Origin, question)
+	if answer.Problem != "" {
+		server.note(answer.Problem)
+	} else {
+		server.noteOK()
+	}
+
+	return answer
+}
+
+func (server *Server) note(reason string) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	server.asked++
+	server.missed++
+
+	if server.firstErr == "" {
+		server.firstErr = reason
+	}
+}
+
+func (server *Server) noteOK() {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	server.asked++
+}
+
+// Missed returns how many questions got no usable reply, out of how many, and
+// the first reason.
+func (server *Server) Missed() (missed, asked int, reason string) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	return server.missed, server.asked, server.firstErr
+}
+
+func reasonOf(err error) string {
+	switch {
+	case errors.Is(err, dnsio.ErrNoAnswer):
+		return err.Error()
+	case errors.Is(err, context.Canceled):
+		return "stopped"
+	default:
+		return err.Error()
+	}
+}
+
+func interpret(reply *dns.Msg, origin string, question Question) *Answer {
+	name := dns.CanonicalName(question.Name)
+
+	switch reply.Rcode {
+	case dns.RcodeRefused:
+		return &Answer{Problem: "refuses to answer for the zone (REFUSED): a name server that does not have the zone does that, and so does a resolver", Status: Lame}
+	case dns.RcodeSuccess, dns.RcodeNameError:
+	default:
+		return &Answer{Problem: "answers " + dns.RcodeToString[reply.Rcode], Status: Failed}
+	}
+
+	if !reply.Authoritative || reply.RecursionAvailable {
+		return notAuthoritative(reply, name, question.Type, origin)
+	}
+
+	answer := &Answer{Items: map[string]Item{}, NoName: reply.Rcode == dns.RcodeNameError}
+	collect(answer, reply.Answer, name, question.Type)
+
+	return answer
+}
+
+func notAuthoritative(reply *dns.Msg, name string, kind uint16, origin string) *Answer {
+	if len(reply.Answer) == 0 && reply.Rcode == dns.RcodeSuccess && !reply.RecursionAvailable {
+		if cut := cutOf(reply, name); cut != "" {
+			if kind == dns.TypeNS && cut == name && name != origin {
+				answer := &Answer{Items: map[string]Item{}}
+				collect(answer, reply.Ns, name, kind)
+
+				return answer
+			}
+
+			return &Answer{Problem: "refers to other name servers for " + strings.TrimSuffix(cut, ".") + ": it does not serve the zone", Status: Lame}
+		}
+	}
+
+	return &Answer{
+		Problem: "is not an authoritative name server: it answers without the authority bit, or with recursion available, as a cache or a network that redirects port 53 does",
+		Status:  NotAuthoritative,
+	}
+}
+
+func cutOf(reply *dns.Msg, name string) string {
+	for _, rr := range reply.Ns {
+		if ns, ok := rr.(*dns.NS); ok && dns.IsSubDomain(dns.CanonicalName(ns.Hdr.Name), name) {
+			return dns.CanonicalName(ns.Hdr.Name)
+		}
+	}
+
+	return ""
+}
+
+func collect(answer *Answer, records []dns.RR, name string, kind uint16) {
+	for _, rr := range records {
+		header := rr.Header()
+		if header.Rrtype != kind || dns.CanonicalName(header.Name) != name {
+			continue
+		}
+
+		value, err := rdata.Normalize(rr)
+		if err != nil {
+			answer.Problem, answer.Status = "sent a record that cannot be read: "+err.Error(), Failed
+
+			return
+		}
+
+		answer.Items[value.Key] = Item{Value: value, TTL: header.Ttl, RR: rr}
+	}
+}
