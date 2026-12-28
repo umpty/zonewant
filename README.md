@@ -4,8 +4,6 @@
 
 Compares what every name server of a domain answers with a file of how it should be.
 
-Not released yet.
-
 ## Install and update
 
 Linux and macOS:
@@ -54,6 +52,8 @@ The zone is the owner of the SOA record in the file, or else its `$ORIGIN`, or e
 | 1 | Something differs, or a name server does not serve the zone |
 | 2 | Wrong usage |
 | 3 | Something could not be checked: a name server was silent, refused, failed (also for one type at one name) or is a cache, or the network answers in the place of the name servers, or the file could not be read |
+
+"Equal" does not cover the kinds of record that the output lists as not asked: the `Not asked:` line names them.
 
 Exit code 1 wins over 3: when something differs and a server was not reached, both are in the output. The words "as they should be" are only used for records that every name server of the zone was asked and answered.
 
