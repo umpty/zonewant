@@ -596,3 +596,13 @@ func TestProgressIsReportedWhileQuestionsAreAsked(t *testing.T) {
 		t.Errorf("progress = %v", seen)
 	}
 }
+
+func TestACutReplyIsNeverTakenForAMissingRecord(t *testing.T) {
+	t.Parallel()
+
+	result := run(t, wantText, []dnstest.Behavior{dnstest.CutWithoutTCP}, []string{wantText})
+
+	if result.Verdict != check.NotChecked || len(result.Findings) != 0 {
+		t.Errorf("verdict = %s, findings = %+v, gaps = %v", result.Verdict, result.Findings, result.Gaps)
+	}
+}

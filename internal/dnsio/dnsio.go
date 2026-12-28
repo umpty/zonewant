@@ -86,7 +86,7 @@ func (c *Client) exchangeAll(ctx context.Context, server netip.AddrPort, asked *
 	case err != nil:
 		return nil, err
 	default:
-		return reply, nil
+		return nil, fmt.Errorf("%w: the reply was cut and TCP failed: %w", ErrUnreachable, tcpErr)
 	}
 }
 
