@@ -8,6 +8,7 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/umpty/zonewant/internal/discover"
 	"github.com/umpty/zonewant/internal/rdata"
 	"github.com/umpty/zonewant/internal/rules"
 	"github.com/umpty/zonewant/internal/zonefile"
@@ -174,6 +175,15 @@ func Compare(fleet *Fleet, answers map[*Server]map[Question]*Answer, zone *zonef
 
 	result.delegation(live)
 	result.serials(live)
+
+	if result.Wanted == 0 && len(wants) == 0 {
+		result.Gaps = append(result.Gaps, "the file holds no record to compare")
+	}
+
+	if fleet.Family != discover.Both {
+		result.Notes = append(result.Notes, "only "+familyName(fleet.Family)+" addresses were asked")
+	}
+
 	result.finish()
 
 	return result
@@ -427,7 +437,7 @@ func (result *Result) delegation(live []*Server) {
 
 		finding := groups[key]
 		if finding == nil {
-			finding = &Finding{Kind: Delegation, Name: result.Origin, Type: dns.TypeNS, Detail: "the parent zone " + delegation.Parent + " lists " + strings.Join(trimmed(parent), ", ")}
+			finding = &Finding{Kind: Delegation, Name: result.Origin, Type: dns.TypeNS, Detail: "the parent zone " + strings.TrimSuffix(delegation.Parent, ".") + " names " + strings.Join(trimmed(parent), ", ")}
 			finding.Extra = names(server.NS)
 			groups[key] = finding
 		}
@@ -450,7 +460,7 @@ func trimmed(names []string) []string {
 func names(list []string) []Shown {
 	out := make([]Shown, len(list))
 	for index, name := range list {
-		out[index] = Shown{Type: dns.TypeNS, Value: rdata.Value{Key: name, Text: name}}
+		out[index] = Shown{Type: dns.TypeNS, Value: rdata.Value{Key: name, Text: strings.TrimSuffix(name, ".")}}
 	}
 
 	return out
@@ -524,4 +534,12 @@ func compareNames(a, b, origin string) int {
 	default:
 		return strings.Compare(a, b)
 	}
+}
+
+func familyName(family discover.Family) string {
+	if family == discover.IPv6 {
+		return "IPv6"
+	}
+
+	return "IPv4"
 }

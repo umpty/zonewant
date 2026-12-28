@@ -103,14 +103,14 @@ complete -F _zonewant zonewant
 		return printAll(streams, fmt.Sprintf(`#compdef zonewant
 _zonewant() {
   case $words[2] in
-    check) _arguments '*:file:_files' %s ;;
+    check) _arguments '*:zone file:_files' %s ;;
     import) _arguments %s ;;
     completions) _values shell bash zsh fish ;;
     *) _values command check import completions man help ;;
   esac
 }
 _zonewant "$@"
-`, quoted(optionNames("check")), quoted(optionNames("import"))))
+`, zshSpecs("check"), zshSpecs("import")))
 	case "fish":
 		return printAll(streams, fish())
 	default:
@@ -118,13 +118,27 @@ _zonewant "$@"
 	}
 }
 
-func quoted(names []string) string {
-	out := make([]string, len(names))
-	for index, name := range names {
-		out[index] = "'" + name + "'"
+func zshSpecs(command string) string {
+	var specs []string
+
+	for _, each := range definitions() {
+		if !each.applies(command) {
+			continue
+		}
+
+		if each.argument == "" {
+			specs = append(specs, "'--"+each.name+"'")
+		} else {
+			action := ""
+			if each.argument == fileArgument {
+				action = "_files"
+			}
+
+			specs = append(specs, "'--"+each.name+"=:"+each.argument+":"+action+"'")
+		}
 	}
 
-	return strings.Join(out, " ")
+	return strings.Join(append(specs, "'--help'"), " ")
 }
 
 func fish() string {
@@ -135,7 +149,12 @@ func fish() string {
 	for _, command := range []string{"check", "import"} {
 		for _, each := range definitions() {
 			if each.applies(command) {
-				fmt.Fprintf(&out, "complete -c zonewant -n '__fish_seen_subcommand_from %s' -l %s\n", command, each.name)
+				required := ""
+				if each.argument != "" {
+					required = " -r"
+				}
+
+				fmt.Fprintf(&out, "complete -c zonewant -n '__fish_seen_subcommand_from %s' -l %s%s\n", command, each.name, required)
 			}
 		}
 	}

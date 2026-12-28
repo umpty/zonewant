@@ -77,7 +77,7 @@ func Run(ctx context.Context, arguments []string, version string, streams Stream
 }
 
 func printAll(streams Streams, text string) int {
-	if _, err := io.WriteString(streams.Stdout, text); err != nil {
+	if _, err := io.WriteString(streams.Stdout, text); err != nil && !closedPipe(err) {
 		return fail(streams, err)
 	}
 
@@ -298,11 +298,7 @@ func report(streams Streams, settings *options, result *check.Result) int {
 	}
 
 	out := bufio.NewWriter(streams.Stdout)
-	if err := write(out, result, options); err != nil {
-		return fail(streams, err)
-	}
-
-	if err := out.Flush(); err != nil {
+	if err := errors.Join(write(out, result, options), out.Flush()); err != nil && !closedPipe(err) {
 		return fail(streams, err)
 	}
 

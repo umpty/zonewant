@@ -28,6 +28,8 @@ const (
 	completions = "completions"
 	aZone       = "a.zone"
 	zoneName    = "example.test"
+	onlyIPv4    = "--only-ipv4"
+	wwwName     = "www"
 )
 
 const header = `
@@ -113,7 +115,7 @@ func TestAnswersArguments(t *testing.T) {
 		{name: "two files", arguments: []string{check, aZone, "b.zone"}, code: 2, stderr: "check takes one zone file"},
 		{name: "bad timeout", arguments: []string{check, "--timeout", "1ms", aZone}, code: 2, stderr: "--timeout"},
 		{name: "bad rate", arguments: []string{check, "--rate", "-1", aZone}, code: 2, stderr: "--rate"},
-		{name: "both families", arguments: []string{check, "--only-ipv4", "--only-ipv6", aZone}, code: 2, stderr: "exclude each other"},
+		{name: "both families", arguments: []string{check, onlyIPv4, "--only-ipv6", aZone}, code: 2, stderr: "exclude each other"},
 		{name: "server needs an address", arguments: []string{check, "--server", "ns1.example.net", aZone}, code: 2, stderr: "is not an IP address"},
 		{name: "import needs a domain", arguments: []string{importCmd}, code: 2, stderr: "import takes a domain"},
 		{name: "missing file", arguments: []string{check, "/nonexistent/example.test.zone"}, code: 3, stderr: "read /nonexistent"},
@@ -298,7 +300,7 @@ func TestImportThenCheckFindsNoDifference(t *testing.T) {
 	live := header + body + "_dmarc TXT \"v=DMARC1; p=none\"\nalias CNAME www\n"
 	arguments := servers(t, live, live)
 
-	imported := execute(t, binary, "", append([]string{importCmd, zoneName, "www", "mail", "_dmarc", "alias", "absent"}, arguments...)...)
+	imported := execute(t, binary, "", append([]string{importCmd, zoneName, wwwName, "mail", "_dmarc", "alias", "absent"}, arguments...)...)
 	if imported.code != 0 {
 		t.Fatalf("import = %+v", imported)
 	}
@@ -321,7 +323,7 @@ func TestImportReportsServersThatDisagree(t *testing.T) {
 
 	binary := build(t)
 	stale := strings.Replace(header+body, "www A 192.0.2.11\n", "", 1)
-	got := execute(t, binary, "", append([]string{importCmd, zoneName, "www", "mail"}, servers(t, header+body, stale)...)...)
+	got := execute(t, binary, "", append([]string{importCmd, zoneName, wwwName, "mail"}, servers(t, header+body, stale)...)...)
 
 	if got.code != 1 {
 		t.Fatalf("outcome = %+v", got)
@@ -525,7 +527,7 @@ func TestOnlyOneFamily(t *testing.T) {
 	file := zoneFile(t, header+body)
 	arguments := servers(t, header+body)
 
-	if got := execute(t, binary, "", append([]string{check, file, "--only-ipv4"}, arguments...)...); got.code != 0 {
+	if got := execute(t, binary, "", append([]string{check, file, onlyIPv4}, arguments...)...); got.code != 0 {
 		t.Errorf("only-ipv4 = %+v", got)
 	}
 
@@ -597,7 +599,7 @@ func TestImportReportsASilentServer(t *testing.T) {
 	silent := dnstest.Start(t, "example.test.", header+body, dnstest.Drop)
 	good := dnstest.Start(t, "example.test.", header+body, dnstest.Normal)
 
-	got := execute(t, binary, "", importCmd, zoneName, "www", "--server", good.Addr.String(), "--server", silent.Addr.String(), "--timeout", "1s")
+	got := execute(t, binary, "", importCmd, zoneName, wwwName, "--server", good.Addr.String(), "--server", silent.Addr.String(), "--timeout", "1s")
 	if got.code != 3 {
 		t.Fatalf("outcome = %+v", got)
 	}
@@ -611,7 +613,7 @@ func TestImportGivesNoVerdictOnACache(t *testing.T) {
 	binary := build(t)
 	cache := dnstest.Start(t, "example.test.", header+body, dnstest.Cache)
 
-	got := execute(t, binary, "", importCmd, zoneName, "www", "--server", cache.Addr.String())
+	got := execute(t, binary, "", importCmd, zoneName, wwwName, "--server", cache.Addr.String())
 	if got.code != 3 || strings.Contains(got.stdout, "www") {
 		t.Errorf("outcome = %+v", got)
 	}
@@ -642,4 +644,134 @@ func TestMissingFinalDotIsAWarning(t *testing.T) {
 	}
 
 	expect(t, "stdout", got.stdout, "warning: example.test. MX: the target mail.example.test.example.test. has the name of the zone twice")
+}
+
+func TestCompletionScriptsAreValid(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+
+	for _, shell := range []string{"bash", "zsh"} {
+		t.Run(shell, func(t *testing.T) {
+			t.Parallel()
+
+			path, err := exec.LookPath(shell)
+			if err != nil {
+				t.Skipf("no %s on this machine", shell)
+			}
+
+			script := execute(t, binary, "", completions, shell)
+			if got := execute(t, path, script.stdout, "-n"); got.code != 0 {
+				t.Errorf("%s -n = %+v", shell, got)
+			}
+		})
+	}
+}
+
+func TestAddressesInOtherSpellings(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+
+	for _, address := range []string{"::1", "[::1]:9", "127.0.0.1", "127.0.0.1:9"} {
+		got := execute(t, binary, "", check, zoneFile(t, header+body), "--server", address, "--timeout", "1s")
+		if got.code != 3 || !strings.Contains(got.stdout, "not checked: ") {
+			t.Errorf("%s: %+v", address, got)
+		}
+	}
+}
+
+func TestAFileWithoutRecordsIsNotEqual(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	got := execute(t, binary, "", append([]string{check, zoneFile(t, "$ORIGIN example.test.\n@ SOA ns1 host 1 3600 600 86400 300\n")}, servers(t, header+body)...)...)
+
+	if got.code != 3 {
+		t.Errorf("outcome = %+v", got)
+	}
+
+	expect(t, "stdout", got.stdout, "not checked: the file holds no record to compare")
+}
+
+func TestEveryRecordLeftOutIsNotEqual(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	got := execute(t, binary, "", append([]string{check, zoneFile(t, "www A 192.0.2.1\n"), "--ignore", "www"}, servers(t, header+body)...)...)
+
+	if got.code != 3 {
+		t.Errorf("outcome = %+v", got)
+	}
+}
+
+func TestOneFamilyIsSaid(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	got := execute(t, binary, "", append([]string{check, zoneFile(t, header+body), onlyIPv4}, servers(t, header+body)...)...)
+
+	if got.code != 0 {
+		t.Fatalf("outcome = %+v", got)
+	}
+
+	expect(t, "stdout", got.stdout, "note: only IPv4 addresses were asked")
+}
+
+func TestTheSameServerTwiceIsAskedOnce(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	server := dnstest.Start(t, "example.test.", header+body, dnstest.Normal)
+	got := execute(t, binary, "", check, zoneFile(t, header+body), "--server", server.Addr.String(), "--server", server.Addr.String())
+
+	if got.code != 0 {
+		t.Fatalf("outcome = %+v", got)
+	}
+
+	expect(t, "stdout", got.stdout, "1 name server answered.")
+}
+
+func TestTooManyNames(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	names := write(t, "names.txt", strings.Repeat("a\n", 2001))
+	got := execute(t, binary, "", importCmd, zoneName, "--names-file", names, "--server", "127.0.0.1:9")
+
+	if got.code != 3 || !strings.Contains(got.stderr, "too large") {
+		t.Errorf("outcome = %+v", got)
+	}
+}
+
+func TestImportReportsAServerThatStopsAnswering(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	quitting := dnstest.Start(t, "example.test.", header+body, dnstest.DropLater)
+
+	got := execute(t, binary, "", importCmd, zoneName, wwwName, "--server", quitting.Addr.String(), "--timeout", "500ms")
+	if got.code != 3 {
+		t.Fatalf("outcome = %+v", got)
+	}
+
+	expect(t, "stderr", got.stderr, "not written, no usable reply:")
+	expect(t, "stderr", got.stderr, "www A")
+}
+
+func TestRulesAndNamesFilesHaveALimit(t *testing.T) {
+	t.Parallel()
+
+	binary := build(t)
+	large := write(t, "large.txt", strings.Repeat("a", 1<<20+1))
+
+	got := execute(t, binary, "", check, zoneFile(t, header+body), "--ignore-file", large, "--server", "127.0.0.1:9")
+	if got.code != 3 || !strings.Contains(got.stderr, "too large") {
+		t.Errorf("rules: %+v", got)
+	}
+
+	got = execute(t, binary, "", importCmd, zoneName, "--names-file", large, "--server", "127.0.0.1:9")
+	if got.code != 3 || !strings.Contains(got.stderr, "too large") {
+		t.Errorf("names: %+v", got)
+	}
 }

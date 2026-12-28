@@ -116,3 +116,14 @@ func TestRouteChangesTheTarget(t *testing.T) {
 		t.Errorf("Ask: %v, %v", reply, err)
 	}
 }
+
+func TestRefusesAReplyToAnotherQuestion(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, "example.test.", zoneText, dnstest.Mismatch)
+
+	_, err := (&dnsio.Client{Timeout: time.Second}).Ask(t.Context(), server.Addr, "www.example.test.", dns.TypeA, false)
+	if !errors.Is(err, dnsio.ErrBadReply) {
+		t.Errorf("error = %v, want %v", err, dnsio.ErrBadReply)
+	}
+}

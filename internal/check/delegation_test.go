@@ -1,6 +1,8 @@
 package check_test
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -226,5 +228,44 @@ func TestCannotFindServersWhenTheParentIsSilent(t *testing.T) {
 	_, err := check.Run(t.Context(), &check.Config{Base: setup.base, Zone: zone(t, wantText), Rules: rules.New(origin)})
 	if err == nil {
 		t.Error("no error without a place to start")
+	}
+}
+
+func TestTooManyAddressesAreRefused(t *testing.T) {
+	t.Parallel()
+
+	var parent, glue strings.Builder
+
+	parent.WriteString("@ SOA a.nic.test. host 1 3600 600 86400 300\n@ NS a.nic.test.\n")
+
+	routes := map[string]*dnstest.Server{
+		"192.0.2.1": dnstest.Start(t, ".", rootText, dnstest.Normal),
+	}
+
+	child := dnstest.Start(t, origin, childZone("ns1.example.test."), dnstest.Normal)
+
+	for index := range 40 {
+		fmt.Fprintf(&parent, "example NS ns%d.example.test.\n", index)
+		fmt.Fprintf(&glue, "ns%d.example A 192.0.2.%d\n", index, 100+index)
+
+		routes[fmt.Sprintf("192.0.2.%d", 100+index)] = child
+	}
+
+	routes["192.0.2.2"] = dnstest.Start(t, "test.", parent.String()+glue.String(), dnstest.Normal)
+
+	client := &dnsio.Client{Timeout: 5 * time.Second, Tries: 1, Route: func(server netip.AddrPort) netip.AddrPort {
+		if found, ok := routes[server.Addr().String()]; ok {
+			return found.Addr
+		}
+
+		return netip.AddrPort{}
+	}}
+
+	_, err := check.Run(t.Context(), &check.Config{
+		Client: client, Resolver: &discover.Resolver{Client: client, Roots: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:53")}},
+		Zone: zone(t, wantText), Rules: rules.New(origin),
+	})
+	if !errors.Is(err, check.ErrTooMany) {
+		t.Errorf("error = %v, want %v", err, check.ErrTooMany)
 	}
 }

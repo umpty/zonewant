@@ -124,3 +124,19 @@ func TestReadNamesTheBadLine(t *testing.T) {
 		t.Errorf("error = %v", err)
 	}
 }
+
+func FuzzAdd(f *testing.F) {
+	for _, seed := range []string{"", "@", "www", "www A", "any www A", "*.x", "_acme-challenge.", "a b c", "\x00", "any", "ANY any ANY"} {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(_ *testing.T, line string) {
+		set := rules.New("example.com.")
+		if err := set.Add(line); err != nil {
+			return
+		}
+
+		set.Ignored("www.example.com.", dns.TypeA)
+		set.Exists("www.example.com.", dns.TypeA)
+	})
+}

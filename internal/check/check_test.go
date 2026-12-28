@@ -534,3 +534,30 @@ func TestRateLimitSpacesTheQuestions(t *testing.T) {
 		t.Errorf("%d questions in %v, want at least %v; verdict = %s", server.Questions(), elapsed, minimum, result.Verdict)
 	}
 }
+
+func TestLoopbackServersNeverMeetTheCanary(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, origin, wantText, dnstest.Normal)
+	interceptor := dnstest.Start(t, origin, wantText, dnstest.Cache)
+
+	result, err := check.Run(t.Context(), &check.Config{
+		Client: &dnsio.Client{Timeout: 5 * time.Second, Tries: 1, Route: func(to netip.AddrPort) netip.AddrPort {
+			if to == check.CanaryAddress() {
+				return interceptor.Addr
+			}
+
+			return to
+		}},
+		Servers: []netip.AddrPort{server.Addr},
+		Canary:  check.CanaryAddress(),
+		Zone:    zone(t, wantText), Rules: rules.New(origin),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.Fleet.Intercepted || interceptor.Questions() != 0 || result.Verdict != check.Equal {
+		t.Errorf("intercepted = %v, the canary was asked %d times, verdict = %s", result.Fleet.Intercepted, interceptor.Questions(), result.Verdict)
+	}
+}

@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	fileArgument  = "FILE"
 	commandCheck  = "check"
 	commandImport = "import"
 	bothCommands  = "check import"
@@ -87,8 +88,8 @@ func definitions() []definition {
 		{"server", "ADDRESS", "ask this server instead of looking up the name servers, can be repeated", bothCommands, many(func(o *options) *list { return &o.servers })},
 		{"root", "ADDRESS", "start looking up from this server instead of a root server, can be repeated", bothCommands, many(func(o *options) *list { return &o.roots })},
 		{"ignore", "RULE", "leave out NAME, NAME TYPE, or ask only that a type exists with 'any NAME TYPE', can be repeated", commandCheck, many(func(o *options) *list { return &o.ignore })},
-		{"ignore-file", "FILE", "read rules from a file, one per line", commandCheck, text(func(o *options) *string { return &o.ignoreFile })},
-		{"names-file", "FILE", "read the names to ask for from a file, one per line", commandImport, text(func(o *options) *string { return &o.namesFile })},
+		{"ignore-file", fileArgument, "read rules from a file, one per line", commandCheck, text(func(o *options) *string { return &o.ignoreFile })},
+		{"names-file", fileArgument, "read the names to ask for from a file, one per line", commandImport, text(func(o *options) *string { return &o.namesFile })},
 		{"json", "", "write JSON", commandCheck, toggle(func(o *options) *bool { return &o.json })},
 		{"quiet", "", "leave out the lines that only say what was asked", commandCheck, toggle(func(o *options) *bool { return &o.quiet })},
 		{"show-txt", "", "show TXT values in full", commandCheck, toggle(func(o *options) *bool { return &o.showTXT })},

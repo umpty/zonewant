@@ -223,3 +223,25 @@ func BenchmarkParse10000Records(b *testing.B) {
 		}
 	}
 }
+
+func FuzzParse(f *testing.F) {
+	for _, seed := range []string{
+		"", "www A 192.0.2.1\n", "$ORIGIN a.example.com.\n@ MX 10 m\n", "$TTL 1h\n( ( (", "$GENERATE 1-5 h$ A 192.0.2.$\n",
+		"$INCLUDE /etc/hosts\n", "a TXT \"unterminated\n", "@ TYPE65 \\# 4 C0000201\n", "\\\n", "@ HTTPS 1 . alpn=h2\n", "*.a A 192.0.2.1\nsub NS ns.sub\nglue.sub A 192.0.2.2\n",
+	} {
+		f.Add([]byte(seed))
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		zone, err := zonefile.Parse(data, "example.com.zone", "example.com.")
+		if err != nil {
+			return
+		}
+
+		for _, record := range zone.Records {
+			if !dns.IsSubDomain("example.com.", record.Name) {
+				t.Fatalf("record %q is outside the zone", record.Name)
+			}
+		}
+	})
+}

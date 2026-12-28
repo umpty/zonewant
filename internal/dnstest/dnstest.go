@@ -18,6 +18,7 @@ type Behavior int
 const (
 	defaultTTL = 300
 	listeners  = 2
+	attempts   = 50
 
 	// answeredBeforeSilence is the number of questions that a DropLater
 	// server answers: the two that find out whether it serves the zone.
@@ -36,6 +37,7 @@ const (
 	TruncateUDP
 	DropLater
 	Resolver
+	Mismatch
 )
 
 // Server is a name server for one or more zones.
@@ -58,17 +60,7 @@ func Start(tb testing.TB, origin, text string, behavior Behavior) *Server {
 	server := &Server{behavior: behavior, data: map[string][]dns.RR{}}
 	server.Add(tb, origin, text)
 
-	var listen net.ListenConfig
-
-	packet, err := listen.ListenPacket(tb.Context(), "udp4", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatalf("listen: %v", err)
-	}
-
-	stream, err := listen.Listen(tb.Context(), "tcp4", packet.LocalAddr().String())
-	if err != nil {
-		tb.Fatalf("listen tcp: %v", err)
-	}
+	packet, stream := listen(tb)
 
 	server.Addr = netip.MustParseAddrPort(packet.LocalAddr().String())
 
@@ -96,6 +88,32 @@ func Start(tb testing.TB, origin, text string, behavior Behavior) *Server {
 	})
 
 	return server
+}
+
+// listen opens a UDP and a TCP socket on the same free port. A port that the
+// system keeps back for TCP, as Windows does for some ranges, is skipped.
+func listen(tb testing.TB) (net.PacketConn, net.Listener) {
+	tb.Helper()
+
+	var config net.ListenConfig
+
+	for range attempts {
+		packet, err := config.ListenPacket(tb.Context(), "udp4", "127.0.0.1:0")
+		if err != nil {
+			tb.Fatalf("listen: %v", err)
+		}
+
+		stream, err := config.Listen(tb.Context(), "tcp4", packet.LocalAddr().String())
+		if err == nil {
+			return packet, stream
+		}
+
+		discard(packet.Close())
+	}
+
+	tb.Fatalf("no port is free for both UDP and TCP")
+
+	return nil, nil
 }
 
 // Add serves another zone as well.
@@ -159,6 +177,10 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 		reply.Authoritative = false
 	}
 
+	if server.behavior == Mismatch {
+		reply.Question[0].Name = "other.test."
+	}
+
 	if server.behavior == Cache || server.behavior == Resolver {
 		reply.RecursionAvailable = true
 	}
@@ -185,7 +207,7 @@ func (server *Server) respond(reply *dns.Msg, name string, kind uint16) bool {
 		reply.Rcode = dns.RcodeRefused
 	case Fail:
 		reply.Rcode = dns.RcodeServerFailure
-	case Normal, Cache, TruncateUDP, Resolver:
+	case Normal, Cache, TruncateUDP, Resolver, Mismatch:
 		server.answer(reply, name, kind)
 	}
 

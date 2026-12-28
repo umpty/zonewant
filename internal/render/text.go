@@ -93,7 +93,7 @@ func asked(result *check.Result) string {
 		return fmt.Sprintf("%s: asked the %d servers that were named, the name servers of the zone were not looked up: %s", zone, len(labels), strings.Join(labels, ", "))
 	}
 
-	return fmt.Sprintf("%s: found %d name servers: %s", zone, len(labels), strings.Join(labels, ", "))
+	return fmt.Sprintf("%s: found %s: %s", zone, nameServers(result.Fleet.Servers), strings.Join(labels, ", "))
 }
 
 func table(out *printer, result *check.Result, options Options) {
@@ -122,12 +122,12 @@ func describe(finding *check.Finding, result *check.Result, options Options) str
 	case check.Replaced:
 		text = "have " + values(finding.Extra, options) + "   want " + values(finding.Missing, options)
 	case check.Delegation:
-		text = "the zone itself lists " + values(finding.Extra, options) + ", " + Safe(finding.Detail)
+		return Safe(strings.Join(finding.Servers, ", ")) + " names " + values(finding.Extra, options) + ", but " + Safe(finding.Detail)
 	case check.NotServing:
 		return Safe(strings.Join(finding.Servers, ", ")) + " " + Safe(finding.Detail)
 	}
 
-	if finding.Detail != "" && finding.Kind != check.Delegation {
+	if finding.Detail != "" {
 		text += " (" + Safe(finding.Detail) + ")"
 	}
 
@@ -158,7 +158,7 @@ func summary(line func(string, ...any), result *check.Result, options Options) {
 			counts += fmt.Sprintf(", %d not checked", result.Unknown)
 		}
 
-		line("%s. %s", counts, answered(len(result.Fleet.Live())))
+		line("%s. %s answered.", counts, nameServers(result.Fleet.Live()))
 	}
 
 	if skipped := notCompared(result); skipped != "" {
@@ -192,10 +192,28 @@ func notCompared(result *check.Result) string {
 	return strings.Join(parts, ", ")
 }
 
-func answered(count int) string {
-	if count == 1 {
-		return "1 name server answered."
+// nameServers counts the name servers among the servers: the name servers,
+// and the addresses when a name server has more than one.
+func nameServers(servers []*check.Server) string {
+	hosts := map[string]bool{}
+
+	for _, server := range servers {
+		if server.Host == "" {
+			hosts[server.Addr.String()] = true
+		} else {
+			hosts[server.Host] = true
+		}
 	}
 
-	return fmt.Sprintf("%d name servers answered.", count)
+	noun := "name servers"
+	if len(hosts) == 1 {
+		noun = "name server"
+	}
+
+	text := fmt.Sprintf("%d %s", len(hosts), noun)
+	if len(servers) != len(hosts) {
+		text += fmt.Sprintf(" at %d addresses", len(servers))
+	}
+
+	return text
 }

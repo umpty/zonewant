@@ -112,6 +112,7 @@ type Fleet struct {
 	Servers     []*Server
 	Delegation  discover.Delegation
 	Explicit    bool
+	Family      discover.Family
 	Intercepted bool
 	// InterceptedBy says what showed it.
 	InterceptedBy string
@@ -124,7 +125,7 @@ type Fleet struct {
 // Gather finds the name servers of the zone and asks each of them for the top
 // of the zone.
 func Gather(ctx context.Context, base *Base) (*Fleet, error) {
-	fleet := &Fleet{Origin: dns.CanonicalName(base.Origin), base: *base, Explicit: len(base.Servers) > 0}
+	fleet := &Fleet{Origin: dns.CanonicalName(base.Origin), base: *base, Explicit: len(base.Servers) > 0, Family: base.Family}
 
 	if err := fleet.find(ctx); err != nil {
 		return fleet, err
@@ -147,7 +148,9 @@ func Gather(ctx context.Context, base *Base) (*Fleet, error) {
 func (fleet *Fleet) find(ctx context.Context) error {
 	if fleet.Explicit {
 		for _, addr := range fleet.base.Servers {
-			fleet.Servers = append(fleet.Servers, &Server{Label: addr.String(), Addr: addr})
+			if !slices.ContainsFunc(fleet.Servers, func(known *Server) bool { return known.Addr == addr }) {
+				fleet.Servers = append(fleet.Servers, &Server{Label: addr.String(), Addr: addr})
+			}
 		}
 
 		return nil
@@ -448,7 +451,7 @@ func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Questio
 	if err != nil {
 		server.failures.Add(1)
 
-		reason := reasonOf(err)
+		reason := reasonOf(err, server.Addr)
 		server.note(reason)
 
 		return &Answer{Problem: reason, Status: NoAnswer}
@@ -494,14 +497,16 @@ func (server *Server) Missed() (missed, asked int, reason string) {
 	return server.missed, server.asked, server.firstErr
 }
 
-func reasonOf(err error) string {
+func reasonOf(err error, addr netip.AddrPort) string {
+	text := err.Error()
+
 	switch {
-	case errors.Is(err, dnsio.ErrNoAnswer):
-		return err.Error()
 	case errors.Is(err, context.Canceled):
 		return "stopped"
+	case addr.Addr().Is6() && (strings.Contains(text, "network is unreachable") || strings.Contains(text, "no route to host")):
+		return text + " (there is no IPv6 route from here: --only-ipv4 leaves IPv6 addresses out)"
 	default:
-		return err.Error()
+		return text
 	}
 }
 

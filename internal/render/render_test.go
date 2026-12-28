@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/miekg/dns"
 
@@ -136,7 +138,7 @@ func TestTextNeverPrintsControlCharacters(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"not checked: ns9", "note: the serial", "warning:", "1 of 3 records as they should be, 1 differ, 1 not checked", render.Safe("Records that are not in the file can only be found by name.")} {
+	for _, want := range []string{"not checked: ns9", "note: the serial", "warning:", "1 of 3 records as they should be, 1 differ, 1 not checked. 0 name servers answered.", render.Safe("Records that are not in the file can only be found by name.")} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
 		}
@@ -207,11 +209,76 @@ func TestInterceptionHidesFindings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !strings.HasPrefix(text.String(), "No verdict: the network answers for them.") || strings.Contains(text.String(), "missing") {
+	if !strings.HasPrefix(text.String(), "No verdict: the network answers for them.") || strings.Contains(text.String(), "missing") ||
+		!strings.Contains(text.String(), "Records that are not in the file can only be found by name.") {
 		t.Errorf("text:\n%s", text.String())
 	}
 
 	if strings.Contains(document.String(), `"www"`) || strings.Contains(document.String(), "missing") || !strings.Contains(document.String(), `"not_checked"`) {
 		t.Errorf("json:\n%s", document.String())
+	}
+}
+
+func TestJSONNeverHoldsControlCharacters(t *testing.T) {
+	t.Parallel()
+
+	finding := check.Finding{
+		Kind: check.Missing, Name: "ev\x1b[2Jil.example.com.", Type: dns.TypeA, Servers: []string{"ns\x07"}, Detail: "d\u202e",
+		Missing: []check.Shown{{Type: dns.TypeA, Value: rdata.Value{Text: "192.0.2.1\x1b"}}},
+	}
+
+	made := result(finding)
+	made.Fleet.Servers = []*check.Server{{Label: "bad\x1b", Reason: "r\x00", Status: check.NoAnswer}}
+
+	var out bytes.Buffer
+	if err := render.JSON(&out, made, render.Options{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.ContainsAny(out.String(), "\x1b\x07\x00\u202e") {
+		t.Errorf("control characters in the JSON:\n%q", out.String())
+	}
+
+	if !strings.Contains(out.String(), `u{1b}`) {
+		t.Errorf("the escape was not written out:\n%s", out.String())
+	}
+}
+
+func FuzzSafe(f *testing.F) {
+	for _, seed := range []string{"", "a\x1b[2Jb", "a\u202eb", "\xff\xfe", "\u200b", "plain"} {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, text string) {
+		got := render.Safe(text)
+		if !utf8.ValidString(got) {
+			t.Fatalf("Safe(%q) = %q is not UTF-8", text, got)
+		}
+
+		for _, char := range got {
+			if unicode.IsControl(char) || unicode.Is(unicode.Cf, char) || unicode.Is(unicode.Zl, char) || unicode.Is(unicode.Zp, char) {
+				t.Fatalf("Safe(%q) = %q holds %U", text, got, char)
+			}
+		}
+	})
+}
+
+func TestDelegationFindingNamesTheServerFirst(t *testing.T) {
+	t.Parallel()
+
+	finding := check.Finding{
+		Kind: check.Delegation, Name: zone, Type: dns.TypeNS, Servers: []string{"ns2"},
+		Extra:  []check.Shown{{Type: dns.TypeNS, Value: rdata.Value{Text: "ns1.example.com"}}},
+		Detail: "the parent zone com names ns1.example.com, ns2.example.com",
+	}
+
+	var out bytes.Buffer
+	if err := render.Text(&out, result(finding), render.Options{Quiet: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "@  NS  ns2 names ns1.example.com, but the parent zone com names ns1.example.com, ns2.example.com\n"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("output:\n%s\nwant a line %q", out.String(), want)
 	}
 }

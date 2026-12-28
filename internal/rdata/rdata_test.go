@@ -92,3 +92,34 @@ func TestTextIsTheDataOnly(t *testing.T) {
 		t.Errorf("Text = %q, want %q", got, want)
 	}
 }
+
+func FuzzNormalize(f *testing.F) {
+	for _, seed := range []string{
+		"a.test. IN A 192.0.2.1", `a.test. IN TXT "a" "b\"c\\d\001"`, "a.test. IN MX 10 M.TEST.", "a.test. IN HTTPS 1 . alpn=h2 ipv4hint=192.0.2.1",
+		"a.test. IN TYPE65000 \\# 3 010203", "a.test. IN CAA 0 Issue \"x\"", "a.test. IN SRV 1 2 3 T.test.", "a.test. IN AAAA ::1",
+	} {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, line string) {
+		parsed, err := dns.NewRR(line)
+		if err != nil || parsed == nil {
+			return
+		}
+
+		first, err := rdata.Normalize(parsed)
+		if err != nil {
+			return
+		}
+
+		again, err := dns.NewRR("a.test. IN " + dns.TypeToString[parsed.Header().Rrtype] + " " + first.Text)
+		if err != nil {
+			return
+		}
+
+		second, err := rdata.Normalize(again)
+		if err != nil || second.Key != first.Key {
+			t.Fatalf("%q: the text %q of %q gives %q (%v)", line, first.Text, first.Key, second.Key, err)
+		}
+	})
+}

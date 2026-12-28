@@ -47,7 +47,7 @@ served() {
 \$TTL 300
 @ SOA ns1 hostmaster $serial 3600 600 86400 300
 @ NS ns1
-@ NS ns2
+$([ "$variant" = one ] || echo "@ NS ns2")
 ns1 A 127.0.0.4
 ns2 A 127.0.0.5
 @ MX 10 $([ "$variant" = stale ] && echo old.mail.example.net. || echo mail)
@@ -66,7 +66,7 @@ _dmarc TXT "v=DMARC1; p=none"
 *.apps A 192.0.2.40
 $bigtxt
 ZONE
-  if [ "$variant" = good ]; then
+  if [ "$variant" = good ] || [ "$variant" = one ]; then
     echo "www A 192.0.2.11"
   else
     echo '@ TXT "google-site-verification=SECRETMARKER1234567890"'
@@ -83,6 +83,8 @@ ZONE
 served example.test 2026122801 good > good.zone
 served example.test 2026122701 stale > stale.zone
 served fine.test 2026122801 good | grep -v "ns3" > fine.zone
+served split.test 2026122801 good | grep -v "ns3" > split.zone
+served split.test 2026122801 one | grep -v "ns3" > split-one.zone
 
 cat > root.zone <<ZONE
 \$TTL 300
@@ -109,6 +111,10 @@ fine NS ns1.fine.test.
 fine NS ns2.fine.test.
 ns1.fine A 127.0.0.4
 ns2.fine A 127.0.0.5
+split NS ns1.split.test.
+split NS ns2.split.test.
+ns1.split A 127.0.0.4
+ns2.split A 127.0.0.5
 ZONE
 
 nsd_instance() {
@@ -127,7 +133,7 @@ nsd_instance() {
 
 nsd_instance root 127.0.0.2 . root.zone
 nsd_instance tld 127.0.0.3 test test.zone
-nsd_instance one 127.0.0.4 example.test good.zone fine.test fine.zone
+nsd_instance one 127.0.0.4 example.test good.zone fine.test fine.zone split.test split.zone
 nsd_instance stale 127.0.0.6 example.test stale.zone
 nsd_instance other 127.0.0.9 other.test good.zone
 
@@ -144,6 +150,9 @@ zone:
     journal-content: none
   - domain: fine.test
     file: /srv/fine.zone
+    journal-content: none
+  - domain: split.test
+    file: /srv/split-one.zone
     journal-content: none
 CONF
 knotd -c /srv/knot/knot.conf > /srv/knot/log 2>&1 &
@@ -217,12 +226,15 @@ ZONE
 
 want example.test > example.test.zone
 want fine.test > fine.test.zone
+want split.test > split.test.zone
 
 echo "--- checks"
 if [ -n "${SHOW:-}" ]; then
   zonewant check example.test.zone --root 127.0.0.2; echo "exit $?"
   echo ----
   zonewant check example.test.zone --server 127.0.0.4 --server 127.0.0.5 --server 127.0.0.1 --timeout 500ms --ignore "@ NS"; echo "exit $?"
+  echo ----
+  zonewant check split.test.zone --root 127.0.0.2; echo "exit $?"
   echo ----
   zonewant check example.test.zone --root 127.0.0.2 --json | jq -c "{result, servers: [.servers[] | {name, status}], findings: [.findings[] | {kind, name, type, servers}]}"
   echo ----
@@ -240,6 +252,10 @@ contains stdout "MX   have 10 old.mail.example.net.   want 10 mail.example.test.
 contains stdout 'extra "google-site-verification=..." #'
 lacks stdout SECRETMARKER
 contains stdout "note: the serial of the zone differs"
+
+expect "the parent and the zone list other name servers" 1 check split.test.zone --root 127.0.0.2
+contains stdout "found 2 name servers: ns1.split.test, ns2.split.test"
+contains stdout "ns2.split.test names ns1.split.test, but the parent zone test names ns1.split.test, ns2.split.test"
 
 expect "json" 1 check example.test.zone --root 127.0.0.2 --json
 if ! jq -e '.result == "different" and (.servers | length) == 3 and (.findings | length) == 3 and (.records.differing >= 1)' /tmp/out/stdout > /dev/null; then
