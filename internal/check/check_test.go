@@ -418,7 +418,12 @@ func TestOrderOfRecordsNeverMakesADifference(t *testing.T) {
 		}
 
 		behaviors, texts := same(2, live.String())
-		if result := run(t, want.String(), behaviors, texts); result.Verdict != check.Equal {
+
+		var result *check.Result
+
+		t.Run("servers", func(sub *testing.T) { result = run(sub, want.String(), behaviors, texts) })
+
+		if result.Verdict != check.Equal {
 			draw.Fatalf("verdict = %s, findings = %+v", result.Verdict, result.Findings)
 		}
 	})
