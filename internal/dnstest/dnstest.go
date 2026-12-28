@@ -38,6 +38,7 @@ const (
 	DropLater
 	Resolver
 	Mismatch
+	NoEDNS
 )
 
 // Server is a name server for one or more zones.
@@ -169,7 +170,7 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 	server.asked = append(server.asked, name+" "+dns.TypeToString[question.Qtype])
 	server.mutex.Unlock()
 
-	if !server.respond(reply, name, question.Qtype) {
+	if !server.respond(request, reply, name, question.Qtype) {
 		return
 	}
 
@@ -193,13 +194,21 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 }
 
 // respond fills the reply as the behavior says, and tells whether to send it.
-func (server *Server) respond(reply *dns.Msg, name string, kind uint16) bool {
+func (server *Server) respond(request, reply *dns.Msg, name string, kind uint16) bool {
 	switch server.behavior {
 	case Drop:
 		return false
 	case DropLater:
 		if server.questions.Load() > answeredBeforeSilence {
 			return false
+		}
+
+		server.answer(reply, name, kind)
+	case NoEDNS:
+		if request.IsEdns0() != nil {
+			reply.Rcode = dns.RcodeFormatError
+
+			return true
 		}
 
 		server.answer(reply, name, kind)

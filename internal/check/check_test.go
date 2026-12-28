@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -559,5 +560,39 @@ func TestLoopbackServersNeverMeetTheCanary(t *testing.T) {
 
 	if result.Fleet.Intercepted || interceptor.Questions() != 0 || result.Verdict != check.Equal {
 		t.Errorf("intercepted = %v, the canary was asked %d times, verdict = %s", result.Fleet.Intercepted, interceptor.Questions(), result.Verdict)
+	}
+}
+
+func TestProgressIsReportedWhileQuestionsAreAsked(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, origin, wantText, dnstest.Normal)
+
+	var (
+		mutex sync.Mutex
+		seen  [][2]int
+	)
+
+	_, err := check.Run(t.Context(), &check.Config{
+		Client:  &dnsio.Client{Timeout: 5 * time.Second, Tries: 1},
+		Servers: []netip.AddrPort{server.Addr},
+		Rate:    20,
+		Progress: func(done, total int) {
+			mutex.Lock()
+			defer mutex.Unlock()
+
+			seen = append(seen, [2]int{done, total})
+		},
+		Zone: zone(t, wantText), Rules: rules.New(origin),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	if len(seen) == 0 || seen[0][1] < 20 || seen[len(seen)-1][0] <= seen[0][0] && len(seen) > 1 {
+		t.Errorf("progress = %v", seen)
 	}
 }

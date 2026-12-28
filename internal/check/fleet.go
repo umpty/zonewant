@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/miekg/dns"
 
@@ -104,6 +105,9 @@ type Base struct {
 	// Rate is the number of questions a second that one server gets. Zero
 	// means no limit.
 	Rate int
+	// Progress, when set, is called once a second while questions are asked,
+	// with the number of questions answered and the number to ask.
+	Progress func(done, total int)
 }
 
 // Fleet is the set of servers of one zone.
@@ -391,7 +395,11 @@ func (fleet *Fleet) AskAll(ctx context.Context, questions []Question) map[*Serve
 	var (
 		group sync.WaitGroup
 		guard sync.Mutex
+		done  atomic.Int64
 	)
+
+	stop := fleet.report(&done, len(live)*len(questions))
+	defer stop()
 
 	for _, server := range live {
 		result[server] = map[Question]*Answer{}
@@ -414,6 +422,7 @@ func (fleet *Fleet) AskAll(ctx context.Context, questions []Question) map[*Serve
 					guard.Lock()
 					found[question] = answer
 					guard.Unlock()
+					done.Add(1)
 				}
 			})
 		}
@@ -434,6 +443,37 @@ func (fleet *Fleet) AskAll(ctx context.Context, questions []Question) map[*Serve
 	group.Wait()
 
 	return result
+}
+
+// report calls the progress function once a second until stop is called.
+func (fleet *Fleet) report(done *atomic.Int64, total int) (stop func()) {
+	if fleet.base.Progress == nil {
+		return func() {}
+	}
+
+	finished := make(chan struct{})
+	ended := make(chan struct{})
+
+	go func() {
+		defer close(ended)
+
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				fleet.base.Progress(int(done.Load()), total)
+			case <-finished:
+				return
+			}
+		}
+	}()
+
+	return func() {
+		close(finished)
+		<-ended
+	}
 }
 
 func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Question) *Answer {

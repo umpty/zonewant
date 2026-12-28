@@ -302,6 +302,16 @@ contains stderr "not written, the name servers answer differently:"
 contains stderr "www A"
 lacks stdout "old.mail"
 
+echo "--- it only reads"
+touch /tmp/marker
+sleep 1
+for command in "check example.test.zone --root 127.0.0.2" "import fine.test www --root 127.0.0.2" "check fine.test.zone --server 127.0.0.4" "man" "completions bash"; do
+  zonewant $command > /dev/null 2>&1
+done
+changed=$(find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /srv -o -path /tmp \) -prune -o -type f -newer /tmp/marker -print 2> /dev/null)
+if [ -z "$changed" ] && ! pgrep -x zonewant > /dev/null; then pass "no file written, no process left"; else fail "it left something behind: $changed"; fi
+if ls /srv /tmp | grep -q zonewant; then fail "a file with the name of the program"; fi
+
 echo "--- dig agrees on what is missing"
 if [ "$(dig +norec +short @127.0.0.6 www.example.test A | sort | tr '\n' ' ')" = "192.0.2.10 " ] && [ "$(dig +norec +short @127.0.0.4 www.example.test A | sort | tr '\n' ' ')" = "192.0.2.10 192.0.2.11 " ]; then
   pass "dig sees the same difference"

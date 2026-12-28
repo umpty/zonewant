@@ -127,3 +127,14 @@ func TestRefusesAReplyToAnotherQuestion(t *testing.T) {
 		t.Errorf("error = %v, want %v", err, dnsio.ErrBadReply)
 	}
 }
+
+func TestAsksAgainWithoutEDNS(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, "example.test.", zoneText, dnstest.NoEDNS)
+
+	reply, err := (&dnsio.Client{Timeout: time.Second}).Ask(t.Context(), server.Addr, "www.example.test.", dns.TypeA, false)
+	if err != nil || reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 2 {
+		t.Errorf("Ask: %v, %v", reply, err)
+	}
+}
