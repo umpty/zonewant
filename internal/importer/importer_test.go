@@ -198,7 +198,82 @@ func TestGlueForNameServersOutsideTheDelegationIsNotACauseToDisagree(t *testing.
 
 	got := build(t, []string{origin, inName}, withOutside, without)
 
-	if len(got.Disagree) != 0 || !strings.Contains(got.Text, "ns.in.example.test.\t300\tIN\tA\t192.0.2.77") || strings.Contains(got.Text, "ns1.example.test.\t300\tIN\tA") {
+	if strings.Contains(strings.Join(got.Disagree, "\n"), "glue of") || !strings.Contains(got.Text, "ns.in.example.test.\t300\tIN\tA\t192.0.2.77") {
 		t.Errorf("disagree = %v, zone file:\n%s", got.Disagree, got.Text)
+	}
+}
+
+const (
+	devZone  = "dev NS dns9\n" + "dns9 A 192.0.2.99\n" + "dns9 AAAA fd00::99\n"
+	devName  = "dev.example.test."
+	dnsNine  = "dns9.example.test."
+	siblings = "in NS ns.in\n" + "ns.in A 192.0.2.77\n" + "ns.in AAAA fd00::77\n" + "sib NS ns.in\n"
+)
+
+func TestAnAddressInTheZoneOutsideTheDelegationIsWritten(t *testing.T) {
+	t.Parallel()
+
+	got := buildWithGlue(t, []string{origin, devName}, dnstest.Start(t, origin, top+devZone, dnstest.Normal))
+
+	for _, want := range []string{dnsNine + "\t300\tIN\tA\t192.0.2.99", dnsNine + "\t300\tIN\tAAAA\tfd00::99"} {
+		if !strings.Contains(got.Text, want) {
+			t.Errorf("zone file lacks %q:\n%s", want, got.Text)
+		}
+	}
+
+	if len(got.NoGlue) != 0 {
+		t.Errorf("no glue = %v", got.NoGlue)
+	}
+}
+
+func TestAnAddressOutsideTheDelegationIsAskedForWhenTheReferralHasNone(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, origin, top+devZone, dnstest.Normal)
+	server.WithoutAdditional()
+
+	got := buildWithGlue(t, []string{origin, devName}, server)
+	if !strings.Contains(got.Text, dnsNine+"\t300\tIN\tA\t192.0.2.99") || len(got.NoGlue) != 0 {
+		t.Errorf("no glue = %v, zone file:\n%s", got.NoGlue, got.Text)
+	}
+}
+
+func TestAnAddressInAnotherDelegationIsWrittenFromTheGlue(t *testing.T) {
+	t.Parallel()
+
+	got := buildWithGlue(t, []string{origin, "sib.example.test."}, dnstest.Start(t, origin, top+siblings, dnstest.Normal))
+
+	if !strings.Contains(got.Text, "ns.in.example.test.\t300\tIN\tA\t192.0.2.77") || !strings.Contains(got.Text, "ns.in.example.test.\t300\tIN\tAAAA\tfd00::77") {
+		t.Errorf("zone file:\n%s", got.Text)
+	}
+}
+
+func TestAnAddressInAnotherDelegationThatNobodyGaveIsNamed(t *testing.T) {
+	t.Parallel()
+
+	server := dnstest.Start(t, origin, top+siblings, dnstest.Normal)
+	server.WithoutAdditional()
+
+	got := buildWithGlue(t, []string{origin, "sib.example.test."}, server)
+	if len(got.NoGlue) != 1 || got.NoGlue[0] != "ns.in.example.test" {
+		t.Errorf("no glue = %v, zone file:\n%s", got.NoGlue, got.Text)
+	}
+}
+
+func TestAnAddressInTheZoneThatNoServerKnowsIsNamed(t *testing.T) {
+	t.Parallel()
+
+	got := buildWithGlue(t, []string{origin, devName}, dnstest.Start(t, origin, top+"dev NS dns9\n", dnstest.Normal))
+	if len(got.NoGlue) != 1 || got.NoGlue[0] != "dns9.example.test" {
+		t.Errorf("no glue = %v", got.NoGlue)
+	}
+}
+
+func TestANameServerInAnotherZoneNeedsNoAddress(t *testing.T) {
+	t.Parallel()
+
+	got := buildWithGlue(t, []string{origin, devName}, dnstest.Start(t, origin, top+"dev NS ns.other.test.\n", dnstest.Normal))
+	if len(got.NoGlue) != 0 || strings.Contains(got.Text, "other.test.\t300\tIN\tA") {
+		t.Errorf("no glue = %v, zone file:\n%s", got.NoGlue, got.Text)
 	}
 }

@@ -26,9 +26,12 @@ const (
 	deadAfter       = 3
 	giveUpAfter     = 3
 	udpTries        = 2
-	maxServers      = 32
-	rounds          = 3
-	dnsPort         = 53
+	// DefaultTypeBudget is the total time of waiting, for one server, after
+	// which an unusual type that it never answered is not asked any more.
+	DefaultTypeBudget = 20 * time.Second
+	maxServers        = 32
+	rounds            = 3
+	dnsPort           = 53
 )
 
 // Errors that stop the work before there is anything to compare.
@@ -121,6 +124,19 @@ type Base struct {
 	// number of questions that are open at one time, and the longest time
 	// that a reply took so far.
 	Announce func(questions, servers, workers int, slowest time.Duration)
+	// TypeBudget is the total time that the replies and the silence for one
+	// unusual type of one server may take, with no answer among them, before
+	// the type is not asked of that server any more. Zero means
+	// DefaultTypeBudget.
+	TypeBudget time.Duration
+}
+
+func (base *Base) typeBudget() time.Duration {
+	if base.TypeBudget > 0 {
+		return base.TypeBudget
+	}
+
+	return DefaultTypeBudget
 }
 
 // Fleet is the set of servers of one zone.
@@ -586,7 +602,7 @@ func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Questio
 		server.timed(time.Since(started))
 	}
 
-	account(server, question, answer, err)
+	account(server, question, answer, err, fleet.base.typeBudget(), time.Since(started))
 
 	return answer
 }
@@ -594,8 +610,8 @@ func (fleet *Fleet) askOne(ctx context.Context, server *Server, question Questio
 // account counts the answer. Silence for an unusual type is counted for the
 // type and not for the server: after a few names without any answer, the type
 // is not asked of that server any more.
-func account(server *Server, question Question, answer *Answer, err error) {
-	countType(server, question, answer, err)
+func account(server *Server, question Question, answer *Answer, err error, budget, took time.Duration) {
+	countType(server, question, answer, err, budget, took)
 
 	if err != nil && !errors.Is(err, dnsio.ErrBadReply) && !Unusual(question.Type) {
 		server.failures.Add(1)
@@ -612,13 +628,18 @@ func account(server *Server, question Question, answer *Answer, err error) {
 	}
 }
 
-func countType(server *Server, question Question, answer *Answer, err error) {
+func countType(server *Server, question Question, answer *Answer, err error, budget, took time.Duration) {
 	switch {
 	case !Unusual(question.Type):
 	case answer.Problem == "":
 		server.answeredType(question.Type)
-	case err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, dnsio.ErrBadReply):
-		server.failedType(question.Type, answer.Problem)
+	case errors.Is(err, context.Canceled) || errors.Is(err, dnsio.ErrBadReply):
+	default:
+		server.failedType(question.Type, answer.Problem, took, budget)
+
+		if err != nil {
+			server.silentType(question.Type)
+		}
 	}
 }
 
@@ -632,9 +653,17 @@ func Unusual(kind uint16) bool {
 	}
 }
 
-type typeCount struct{ failed, answered int }
+type typeCount struct {
+	failed, answered int
+	spent            time.Duration
+	over             bool
+}
 
-func (server *Server) failedType(kind uint16, reason string) {
+func (count *typeCount) given() bool {
+	return count.answered == 0 && (count.failed >= giveUpAfter || count.over)
+}
+
+func (server *Server) failedType(kind uint16, reason string, took, budget time.Duration) {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
 
@@ -646,7 +675,10 @@ func (server *Server) failedType(kind uint16, reason string) {
 		server.types[kind] = &typeCount{}
 	}
 
-	server.types[kind].failed++
+	count := server.types[kind]
+
+	count.spent += took
+	count.over = count.over || count.spent >= budget
 
 	if server.stopReason == nil {
 		server.stopReason = map[uint16]string{}
@@ -655,6 +687,13 @@ func (server *Server) failedType(kind uint16, reason string) {
 	if _, ok := server.stopReason[kind]; !ok {
 		server.stopReason[kind] = reason
 	}
+}
+
+func (server *Server) silentType(kind uint16) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	server.types[kind].failed++
 }
 
 func (server *Server) answeredType(kind uint16) {
@@ -680,7 +719,7 @@ func (server *Server) stopped(kind uint16) bool {
 
 	count := server.types[kind]
 
-	return count != nil && count.answered == 0 && count.failed >= giveUpAfter
+	return count != nil && count.given()
 }
 
 // GivenUp returns the types that were not asked any more, with the reason of
@@ -692,7 +731,7 @@ func (server *Server) GivenUp() map[uint16]string {
 	out := map[uint16]string{}
 
 	for kind, count := range server.types {
-		if count.answered == 0 && count.failed >= giveUpAfter {
+		if count.given() {
 			out[kind] = server.stopReason[kind]
 		}
 	}

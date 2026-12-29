@@ -44,3 +44,14 @@ func SilentType(timeout time.Duration, workers, giveUp, tries int) time.Duration
 
 	return time.Duration(giveUp+workers) * waits / time.Duration(workers)
 }
+
+// SlowType returns the most that a type costs that a server refuses or answers
+// slowly: the budget of waiting in total, shared by the questions that are open
+// at one time, and the last replies that were already on their way.
+func SlowType(budget, timeout time.Duration, workers, tries int) time.Duration {
+	if workers <= 0 {
+		return 0
+	}
+
+	return budget/time.Duration(workers) + time.Duration(tries+1)*timeout
+}

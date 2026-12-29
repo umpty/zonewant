@@ -1,0 +1,116 @@
+set -uo pipefail
+
+failures=0
+mkdir -p /srv /tmp/out
+cd /srv
+
+pass() { echo "ok    $1"; }
+fail() { echo "FAIL  $1"; failures=$((failures + 1)); }
+
+cat > original.zone <<ZONE
+\$ORIGIN tab.test.
+\$TTL 300
+@ SOA ns1 hostmaster 1 3600 600 86400 300
+@ NS ns1
+ns1 A 127.0.0.30
+in1 NS ns.in1
+ns.in1 A 192.0.2.11
+ns.in1 AAAA fd00::11
+in2 NS ns.in2
+ns.in2 A 192.0.2.12
+ns.in2 AAAA fd00::12
+dev NS dns9
+dns9 A 192.0.2.99
+dns9 AAAA fd00::99
+ext NS ns.other.test.
+sib NS ns.in1
+mix NS ns.mix
+mix NS dns9
+ns.mix A 192.0.2.13
+ZONE
+
+cat > in2.zone <<ZONE
+\$ORIGIN in2.tab.test.
+\$TTL 300
+@ SOA ns hostmaster 1 3600 600 86400 300
+@ NS ns
+ns A 192.0.2.12
+ns AAAA fd00::12
+ZONE
+
+nsd_serve() {
+  local dir=$1 address=$2
+  shift 2
+  mkdir -p "/srv/$dir"
+  {
+    printf 'server:\n  ip-address: %s\n  port: 53\n  do-ip6: no\n  zonesdir: "/srv"\n  database: ""\n  pidfile: "/srv/%s/pid"\n  username: ""\nremote-control:\n  control-enable: no\n' "$address" "$dir"
+    while [ $# -gt 0 ]; do
+      printf 'zone:\n  name: "%s"\n  zonefile: "%s"\n' "$1" "$2"
+      shift 2
+    done
+  } > "/srv/$dir/nsd.conf"
+  nsd -c "/srv/$dir/nsd.conf" -d > "/srv/$dir/log" 2>&1 &
+}
+
+nsd_serve original 127.0.0.30 tab.test original.zone in2.tab.test in2.zone
+
+for _ in $(seq 1 50); do
+  dig +time=1 +tries=1 +norec +noall +comments @127.0.0.30 tab.test SOA 2> /dev/null | grep -q 'status: NOERROR' && break
+  sleep 0.2
+done
+
+expected() {
+  cat <<TABLE
+in1 ns.in1.tab.test. 192.0.2.11 fd00::11
+in2 ns.in2.tab.test. 192.0.2.12 fd00::12
+dev dns9.tab.test. 192.0.2.99 fd00::99
+sib ns.in1.tab.test. 192.0.2.11 fd00::11
+mix ns.mix.tab.test. 192.0.2.13
+mix dns9.tab.test. 192.0.2.99 fd00::99
+ext - -
+TABLE
+}
+
+verdict() {
+  local label=$1 program=$2 lost=""
+  local address=$3
+
+  $program import tab.test in1 in2 dev ext sib mix --root 127.0.0.30 > "imported-$label.zone" 2> "imported-$label.err"
+  echo $? > "imported-$label.code"
+
+  nsd_serve "served-$label" "$address" tab.test "imported-$label.zone"
+  for _ in $(seq 1 50); do
+    dig +time=1 +tries=1 +norec +noall +comments "@$address" tab.test SOA 2> /dev/null | grep -q 'status: NOERROR' && break
+    sleep 0.2
+  done
+
+  while read -r child target addresses; do
+    [ "$target" = "-" ] && continue
+    dig +time=2 +tries=1 +norec +noall +additional "@$address" "$child.tab.test" NS > "referral-$label-$child" 2> /dev/null
+    for each in $addresses; do
+      grep -qF "$target" "referral-$label-$child" && grep -qF "$each" "referral-$label-$child" || lost="$lost $child($target $each)"
+    done
+  done < <(expected)
+
+  if [ -n "${SHOW:-}" ]; then cat "imported-$label.zone" >&2; for f in referral-$label-*; do echo "== $f" >&2; cat "$f" >&2; done; fi
+  echo "$lost"
+}
+
+echo "--- every child zone can still be found at a name server that loaded the imported file"
+new=$(verdict new zonewant 127.0.0.21)
+if [ -z "$new" ]; then pass "import of zonewant: every name server of every child has its address in the referral"; else fail "import of zonewant lost:$new"; fi
+echo "exit code of import: $(cat imported-new.code), stderr: $(tr '\n' ' ' < imported-new.err | cut -c1-200)"
+
+if command -v zonewant-old > /dev/null; then
+  old=$(verdict old zonewant-old 127.0.0.22)
+  echo "info  the old version lost:${old:- nothing}  (exit code $(cat imported-old.code))"
+fi
+
+pkill nsd > /dev/null 2>&1 || true
+
+if [ "$failures" -ne 0 ]; then
+  echo "$failures failed"
+  exit 1
+fi
+
+echo "all passed"
