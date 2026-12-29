@@ -907,31 +907,5 @@ func TestImportNamesANameServerInsideADelegationThatHasNoAddress(t *testing.T) {
 		t.Fatalf("outcome = %+v", got)
 	}
 
-	expect(t, "stderr", got.stderr, "no address is known for a name server of a delegation that lies in the zone, so the file cannot be loaded: ns.in.example.test")
-}
-
-func TestImportNamesAnAddressOutsideTheDelegationThatHasNone(t *testing.T) {
-	t.Parallel()
-
-	binary := build(t)
-	got := execute(t, binary, "", append([]string{importCmd, zoneName, "dev"}, servers(t, header+body+"dev NS dns9\n")...)...)
-
-	if got.code != 1 {
-		t.Fatalf("outcome = %+v", got)
-	}
-
-	expect(t, "stderr", got.stderr, "so the file cannot be loaded: dns9.example.test")
-}
-
-func TestImportLeavesOutAnAddressThatTheServersDisagreeOn(t *testing.T) {
-	t.Parallel()
-
-	binary := build(t)
-	got := execute(t, binary, "", append([]string{importCmd, zoneName, "dev"}, servers(t, header+body+"dev NS dns9\n"+"dns9 A 192.0.2.99\n", header+body+"dev NS dns9\n"+"dns9 A 192.0.2.98\n")...)...)
-
-	if got.code != 1 || strings.Contains(got.stdout, "dns9.example.test.\t300\tIN\tA") {
-		t.Fatalf("outcome = %+v", got)
-	}
-
-	expect(t, "stderr", got.stderr, "answer differently: glue of dev NS")
+	expect(t, "stderr", got.stderr, "no address is known for a name server inside a delegation, so the file cannot be loaded: ns.in.example.test")
 }

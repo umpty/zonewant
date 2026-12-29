@@ -4,7 +4,6 @@ package importer
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -125,31 +124,24 @@ func below(name string, delegated []string) bool {
 	return slices.ContainsFunc(delegated, func(cut string) bool { return name != cut && dns.IsSubDomain(cut, name) })
 }
 
-// targets returns the name servers of a delegation that lie in the zone: the
-// zone file needs their addresses, wherever they are.
-func targets(origin string, items []check.Item) []string {
-	var found []string
+// inside returns the name servers of a delegation that lie in the delegated
+// zone itself: their addresses cannot be found anywhere else.
+func inside(cut string, items []check.Item) []string {
+	var targets []string
 
 	for _, item := range items {
-		if ns, ok := item.RR.(*dns.NS); ok && dns.IsSubDomain(origin, dnsname.Canon(ns.Ns)) {
-			found = append(found, dnsname.Canon(ns.Ns))
+		if ns, ok := item.RR.(*dns.NS); ok && dns.IsSubDomain(cut, dnsname.Canon(ns.Ns)) {
+			targets = append(targets, dnsname.Canon(ns.Ns))
 		}
 	}
 
-	slices.Sort(found)
+	slices.Sort(targets)
 
-	return slices.Compact(found)
+	return targets
 }
 
-// belowOther tells whether a name lies below a delegation other than its own:
-// it can only be asked for there through the glue.
-func belowOther(name, own string, delegated []string) bool {
-	return slices.ContainsFunc(delegated, func(cut string) bool { return cut != own && dns.IsSubDomain(cut, name) })
-}
-
-// GlueQuestions lists the addresses to ask for: those of name servers of a
-// delegation that lie in the zone, when the referral or the answer gave no
-// address for them and they can be asked for.
+// GlueQuestions lists the addresses to ask for: those of name servers inside a
+// delegation that the referral or the answer gave no address for.
 func GlueQuestions(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*check.Answer, delegated []string) []check.Question {
 	var questions []check.Question
 
@@ -165,8 +157,8 @@ func GlueQuestions(fleet *check.Fleet, answers map[*check.Server]map[check.Quest
 				items = append(items, item)
 			}
 
-			for _, target := range targets(fleet.Origin, items) {
-				if !hasGlue(answer.Glue, target) && !belowOther(target, cut, delegated) {
+			for _, target := range inside(cut, items) {
+				if !hasGlue(answer.Glue, target) {
 					questions = append(questions,
 						check.Question{Name: target, Type: dns.TypeA}, check.Question{Name: target, Type: dns.TypeAAAA})
 				}
@@ -195,116 +187,30 @@ func hasGlue(glue map[string]check.Item, target string) bool {
 	return false
 }
 
-// addresses is the one place that writes the addresses of the name servers of
-// a delegation that lie in the zone, inside the delegation or outside it. Each
-// address goes through settle: it is written when the servers agree, and left
-// out and named when they differ or one gave no usable reply. A name server
-// that no address is known for is named too.
-func (result *Result) addresses(fleet *check.Fleet, live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, cut check.Question, items []check.Item) []line {
-	var lines []line
+// addresses adds the addresses of the name servers inside a delegation that
+// the glue lacks, from the answers for their names, and names the ones that no
+// address is known for.
+func (result *Result) addresses(live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, question check.Question, items []check.Item, glue []line) []line {
+	for _, target := range inside(question.Name, items) {
+		if slices.ContainsFunc(glue, func(each line) bool { return each.name == target }) {
+			continue
+		}
 
-	for _, target := range targets(fleet.Origin, items) {
-		var found, trouble bool
+		found := false
 
 		for _, kind := range []uint16{dns.TypeA, dns.TypeAAAA} {
-			question := check.Question{Name: target, Type: kind}
-			got, verdict := settle(live, answers, cut.Name, question)
-
-			switch verdict {
-			case stateSame:
-				found = found || len(got) > 0
-				lines = append(lines, linesOf(got)...)
-			case stateDiffer:
-				trouble = true
-
-				result.differ("glue of " + label(cut, fleet.Origin))
-			case stateGap:
-				trouble = true
-
-				result.Gaps = append(result.Gaps, label(question, fleet.Origin))
+			if got, state := agree(live, answers, check.Question{Name: target, Type: kind}); state == stateSame && len(got) > 0 {
+				glue = append(glue, linesOf(got)...)
+				found = true
 			}
 		}
 
-		if !found && !trouble {
+		if !found {
 			result.NoGlue = append(result.NoGlue, strings.TrimSuffix(target, "."))
 		}
 	}
 
-	return lines
-}
-
-func (result *Result) differ(what string) {
-	if !slices.Contains(result.Disagree, what) {
-		result.Disagree = append(result.Disagree, what)
-	}
-}
-
-// given collects what one server gave for an address: its answer for the name
-// and the glue of every referral or answer of it that names it.
-func given(server *check.Server, answers map[*check.Server]map[check.Question]*check.Answer, question check.Question) (items map[string]check.Item, broken bool) {
-	items = map[string]check.Item{}
-
-	if direct := answers[server][question]; direct != nil {
-		if direct.Problem != "" && !direct.Referral {
-			broken = true
-		}
-
-		maps.Copy(items, direct.Items)
-	}
-
-	maps.Copy(items, glueFor(answers[server], question))
-
-	return items, broken && len(items) == 0
-}
-
-// glueFor returns the glue that the answers of a server give for an address.
-func glueFor(answers map[check.Question]*check.Answer, question check.Question) map[string]check.Item {
-	found := map[string]check.Item{}
-
-	for asked, answer := range answers {
-		if asked.Type != dns.TypeNS || answer == nil {
-			continue
-		}
-
-		for key, item := range answer.Glue {
-			if dnsname.Canon(item.RR.Header().Name) == question.Name && item.RR.Header().Rrtype == question.Type {
-				found[key] = item
-			}
-		}
-	}
-
-	return found
-}
-
-// settle decides one address of a name server of the delegation at cut. Inside
-// the delegation every server must give it. Outside, a server that gave none
-// does not count, but a server that gave no usable reply does.
-func settle(live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, cut string, question check.Question) ([]check.Item, state) {
-	inside := dns.IsSubDomain(cut, question.Name)
-
-	var first map[string]check.Item
-
-	for _, server := range live {
-		items, broken := given(server, answers, question)
-
-		switch {
-		case broken:
-			return nil, stateGap
-		case len(items) == 0 && !inside:
-			continue
-		case first == nil:
-			first = items
-		case !sameGlue(first, items):
-			return nil, stateDiffer
-		}
-	}
-
-	out := make([]check.Item, 0, len(first))
-	for _, item := range first {
-		out = append(out, item)
-	}
-
-	return out, stateSame
+	return glue
 }
 
 // Followups names the name servers of the zone that are inside the zone and
@@ -345,9 +251,9 @@ func Build(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*che
 			continue
 		}
 
-		items, verdict := agree(live, answers, question)
+		items, state := agree(live, answers, question)
 
-		switch verdict {
+		switch state {
 		case stateGap:
 			result.Gaps = append(result.Gaps, label(question, fleet.Origin))
 		case stateDiffer:
@@ -369,15 +275,20 @@ func Build(fleet *check.Fleet, answers map[*check.Server]map[check.Question]*che
 func (result *Result) keep(fleet *check.Fleet, live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, question check.Question, items []check.Item) []line {
 	lines := linesOf(items)
 
-	if question.Type == dns.TypeNS && question.Name != fleet.Origin {
-		lines = append(lines, result.addresses(fleet, live, answers, question, items)...)
+	glue, same := glueLines(live, answers, question)
+	if !same {
+		result.Disagree = append(result.Disagree, "glue of "+label(question, fleet.Origin))
+	}
+
+	if question.Type == dns.TypeNS && question.Name != fleet.Origin && same {
+		glue = result.addresses(live, answers, question, items, glue)
 	}
 
 	if wildcard(fleet, live, answers, question, items) {
 		result.Wildcards = append(result.Wildcards, label(question, fleet.Origin))
 	}
 
-	return lines
+	return append(lines, glue...)
 }
 
 type line struct {
@@ -470,6 +381,33 @@ func childOf(name, origin string) bool {
 	_, parent, _ := strings.Cut(name, ".")
 
 	return parent == origin
+}
+
+// glueLines returns the glue that the referral of a delegation gave, when
+// every server gave the same. It tells whether they did.
+func glueLines(live []*check.Server, answers map[*check.Server]map[check.Question]*check.Answer, question check.Question) (lines []line, same bool) {
+	if question.Type != dns.TypeNS || len(live) == 0 {
+		return nil, true
+	}
+
+	first := answers[live[0]][question]
+	if first == nil {
+		return nil, true
+	}
+
+	for _, server := range live[1:] {
+		other := answers[server][question]
+		if other == nil || !sameGlue(first.Glue, other.Glue) {
+			return nil, false
+		}
+	}
+
+	items := make([]check.Item, 0, len(first.Glue))
+	for _, item := range first.Glue {
+		items = append(items, item)
+	}
+
+	return linesOf(items), true
 }
 
 func sameGlue(a, b map[string]check.Item) bool {

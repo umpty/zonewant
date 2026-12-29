@@ -119,12 +119,21 @@ lagging() {
 
   zonewant import tab.test in1 in2 dev ext sib mix --server 127.0.0.30 --server "$address" > "lag-$label.out" 2> "lag-$label.err"
   local code=$?
+  if command -v zonewant-old > /dev/null; then
+    zonewant-old import tab.test in1 in2 dev ext sib mix --server 127.0.0.30 --server "$address" > "lag-$label.old.out" 2> "lag-$label.old.err"
+    local oldcode=$?
+    if [ "$oldcode" -ne "$code" ] || ! cmp -s "lag-$label.out" "lag-$label.old.out" || ! cmp -s "lag-$label.err" "lag-$label.old.err"; then fail "lagging $label: not the same as the old version"; fi
+  fi
   if [ "$code" -eq 1 ] && ! grep -Eq "$forbidden" "lag-$label.out"; then pass "lagging $label: left out and named, exit $code"; else fail "lagging $label: exit $code"; grep -E "$forbidden" "lag-$label.out"; fi
 }
 
 lagging a 's/^dns9 A 192.0.2.99/dns9 A 192.0.2.98/' '^dns9.tab.test.[[:space:]]+300[[:space:]]+IN[[:space:]]+A[[:space:]]' 127.0.0.31
 lagging aaaa 's/^dns9 AAAA fd00::99/dns9 AAAA fd00::98/' '^dns9.tab.test.[[:space:]]+300[[:space:]]+IN[[:space:]]+AAAA[[:space:]]' 127.0.0.32
 lagging ns 's/^dev NS dns9/dev NS dns8/' '^dev.tab.test.[[:space:]]+300[[:space:]]+IN[[:space:]]+NS[[:space:]]' 127.0.0.33
+lagging noaaaa '/^dns9 AAAA/d' '^dns9.tab.test.[[:space:]]+300[[:space:]]+IN[[:space:]]+AAAA[[:space:]]' 127.0.0.35
+lagging noa '/^dns9 A 192/d' '^dns9.tab.test.[[:space:]]+300[[:space:]]+IN[[:space:]]+A[[:space:]]' 127.0.0.36
+lagging nodns9 '/^dns9 /d' '^dns9.tab.test.[[:space:]]+300[[:space:]]+IN[[:space:]]+(A|AAAA)[[:space:]]' 127.0.0.37
+lagging noinaaaa '/^ns.in1 AAAA/d' '^ns.in1.tab.test.[[:space:]]+300[[:space:]]+IN[[:space:]]+AAAA[[:space:]]' 127.0.0.38
 lagging glue 's/^ns.in1 A 192.0.2.11/ns.in1 A 192.0.2.10/' '^ns.in1.tab.test.[[:space:]]+300[[:space:]]+IN[[:space:]]+A[[:space:]]' 127.0.0.34
 
 zonewant import tab.test dev --server 127.0.0.30 --server 127.0.0.49 > lag-none.out 2> lag-none.err
