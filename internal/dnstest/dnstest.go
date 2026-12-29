@@ -2,6 +2,8 @@
 package dnstest
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"strings"
@@ -21,7 +23,10 @@ type Behavior int
 const (
 	defaultTTL = 300
 	listeners  = 2
-	attempts   = 50
+	attempts   = 200
+	ownChoice  = 4
+	firstPort  = 20000
+	lastPort   = 60000
 
 	// answeredBeforeSilence is the number of questions that a DropLater
 	// server answers: the two that find out whether it serves the zone.
@@ -113,10 +118,15 @@ func listen(tb testing.TB) (net.PacketConn, net.Listener) {
 
 	var config net.ListenConfig
 
-	for range attempts {
-		stream, err := config.Listen(tb.Context(), "tcp4", "127.0.0.1:0")
+	for attempt := range attempts {
+		address := "127.0.0.1:0"
+		if attempt >= attempts/ownChoice {
+			address = fmt.Sprintf("127.0.0.1:%d", firstPort+rand.IntN(lastPort-firstPort)) //nolint:gosec // a port for a test server, not a secret
+		}
+
+		stream, err := config.Listen(tb.Context(), "tcp4", address)
 		if err != nil {
-			tb.Fatalf("listen tcp: %v", err)
+			continue
 		}
 
 		packet, err := config.ListenPacket(tb.Context(), "udp4", stream.Addr().String())
