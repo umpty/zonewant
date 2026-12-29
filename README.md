@@ -137,14 +137,7 @@ On a terminal, `check` shows how many questions are answered, once a second, on 
 
 ### Pace
 
-A name server that rate limits identical answers cuts or drops the answers to a fast run of "no data" questions, so one server gets 100 questions a second. Every name of the file costs 16 questions, and the output says before a large run how many questions are coming. On a lab of two NSD servers with 500 names (8,000 questions to each):
-
-| | Time | Memory |
-|---|---|---|
-| default, 100 a second per server | 81 s | 19 MB |
-| `--rate 0` | 44 s, with the default rate limiting of NSD 4.12 | 20 MB |
-
-Median of two runs in a container on an Apple M4 Max, with other work on the machine. Reading a file of 10,000 records takes 80 ms.
+A name server that rate limits identical answers cuts or drops the answers to a fast run of "no data" questions, so one server gets 100 questions a second. Every name of the file costs 16 questions, and the output says before a large run how many questions are coming. With 500 names and two name servers count on about a minute and a half and 20 MB of memory. `--rate 0` is faster on servers of your own.
 
 ## What it cannot see
 
