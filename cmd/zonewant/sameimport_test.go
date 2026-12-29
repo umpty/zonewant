@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -21,6 +22,7 @@ const (
 	device   = "dev"
 	sibling  = "sib"
 	previous = "v0.1.0"
+	windows  = "windows"
 )
 
 func program(t *testing.T, directory, binary string, environment []string, arguments ...string) string {
@@ -34,7 +36,15 @@ func program(t *testing.T, directory, binary string, environment []string, argum
 		t.Fatalf("go %s: %v\n%s", strings.Join(arguments, " "), err, output)
 	}
 
-	return filepath.Join(directory, binary)
+	return filepath.Join(directory, binary+suffix())
+}
+
+func suffix() string {
+	if runtime.GOOS == windows {
+		return ".exe"
+	}
+
+	return ""
 }
 
 func importOf(t *testing.T, binary string, arguments []string) outcome {
@@ -79,8 +89,8 @@ func TestImportGivesTheSameAsTheFirstRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_ = program(t, source, "zonewant", nil, "build", "-o", filepath.Join(newDirectory, "zonewant"), ".")
-	current := filepath.Join(newDirectory, "zonewant")
+	_ = program(t, source, "zonewant", nil, "build", "-o", filepath.Join(newDirectory, "zonewant"+suffix()), ".")
+	current := filepath.Join(newDirectory, "zonewant"+suffix())
 	old := program(t, oldDirectory, "zonewant", []string{"GOBIN=" + oldDirectory}, "install", "github.com/umpty/zonewant/cmd/zonewant@"+previous)
 
 	variants := map[string]string{

@@ -366,7 +366,7 @@ func TestStopsQuietlyWhenOutputIsClosed(t *testing.T) {
 	command.Stderr = &stderr
 
 	err = run(command)
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == windows {
 		if err != nil {
 			t.Errorf("run: %v, want success", err)
 		}
@@ -433,7 +433,7 @@ func build(t *testing.T) string {
 	t.Helper()
 
 	binary := filepath.Join(t.TempDir(), "zonewant")
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == windows {
 		binary += ".exe"
 	}
 
