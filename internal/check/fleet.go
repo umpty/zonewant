@@ -99,7 +99,10 @@ type Answer struct {
 	Status  Status
 	// NoName is set when the server said that the name does not exist.
 	NoName bool
-	Items  map[string]Item
+	// Referral is set when the server sent the question on to the name servers
+	// of a delegation: it holds no answer for the name itself.
+	Referral bool
+	Items    map[string]Item
 	// Glue holds the addresses that a referral gives for its name servers.
 	Glue map[string]Item
 }
@@ -824,7 +827,7 @@ func notAuthoritative(reply *dns.Msg, name string, kind uint16, origin string) *
 				return answer
 			}
 
-			return &Answer{Problem: "refers to other name servers for " + strings.TrimSuffix(cut, ".") + ": it does not serve the zone", Status: Lame}
+			return &Answer{Problem: "refers to other name servers for " + strings.TrimSuffix(cut, ".") + ": it does not serve the zone", Status: Lame, Referral: true}
 		}
 	}
 
