@@ -383,6 +383,10 @@ func announce(streams Streams, settings *options) func(questions, servers, worke
 
 		streams.sayf("zonewant: a type that a server gives no answer for costs at most about %s more, and then it is not asked of that server any more", silent.Round(time.Second))
 
+		slow := plan.SlowType(check.DefaultTypeBudget, settings.timeout, workers, udpTries)
+
+		streams.sayf("zonewant: a type that a server refuses or answers slowly is not asked of that server any more after %s of waiting in total, which costs at most about %s of the run", check.DefaultTypeBudget, slow.Round(time.Second))
+
 		if !plan.Fits(estimate, settings.maxTime) {
 			streams.sayf("zonewant: that is more than --max-time %s: the run will stop before it is done, and nothing is compared. Raise --max-time or --rate", settings.maxTime)
 		}

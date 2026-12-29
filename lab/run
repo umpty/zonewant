@@ -18,9 +18,25 @@ docker image inspect "$image" > /dev/null 2>&1 || docker build --memory 2g -t "$
 arch=$(docker run --rm "$image" dpkg --print-architecture)
 (cd "$root" && GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -o "$work/zonewant" ./cmd/zonewant)
 
+if [ -n "${ZONEWANT_OLD:-}" ] && [ -f "$ZONEWANT_OLD" ]; then
+  old=$ZONEWANT_OLD
+elif [ -n "${ZONEWANT_OLD:-}" ]; then
+  case "$arch" in arm64) kind=aarch64 ;; *) kind=x86_64 ;; esac
+  mkdir "$work/old"
+  (cd "$work/old" && gh release download "$ZONEWANT_OLD" -R umpty/zonewant -p "*-linux-$kind.tar.gz" && tar -xzf ./*.tar.gz --strip-components=1)
+  old="$work/old/zonewant"
+fi
+
 docker create --name "$name" --cpus 2 --memory 1g --pids-limit 400 "$image" sleep 600 > /dev/null
 docker cp "$work/zonewant" "$name:/usr/local/bin/zonewant"
 docker cp "$here/scenario" "$name:/scenario"
 docker cp "$here/bench" "$name:/bench"
+docker cp "$here/delegations" "$name:/delegations"
+if [ -n "${old:-}" ]; then docker cp "$old" "$name:/usr/local/bin/zonewant-old"; fi
 docker start "$name" > /dev/null
-docker exec -e SHOW="${SHOW:-}" "$name" bash "/${1:-scenario}"
+if [ -n "${1:-}" ]; then
+  docker exec -e SHOW="${SHOW:-}" "$name" bash "/$1"
+else
+  docker exec -e SHOW="${SHOW:-}" "$name" bash /scenario
+  docker exec "$name" bash /delegations
+fi

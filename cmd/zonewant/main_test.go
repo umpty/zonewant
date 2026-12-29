@@ -907,5 +907,5 @@ func TestImportNamesANameServerInsideADelegationThatHasNoAddress(t *testing.T) {
 		t.Fatalf("outcome = %+v", got)
 	}
 
-	expect(t, "stderr", got.stderr, "no address is known for a name server inside a delegation, so the file cannot be loaded: ns.in.example.test")
+	expect(t, "stderr", got.stderr, "no address is known for a name server of a delegation that lies in the zone, so the file cannot be loaded: ns.in.example.test")
 }

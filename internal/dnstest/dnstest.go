@@ -65,6 +65,7 @@ type Server struct {
 	rejected  map[uint16]int
 	once      map[string]*countdown
 	delay     time.Duration
+	slow      map[uint16]time.Duration
 	bare      bool
 	asked     []string
 	servers   []*dns.Server
@@ -206,6 +207,12 @@ func (server *Server) serve(writer dns.ResponseWriter, request *dns.Msg) {
 	time.Sleep(wait)
 
 	server.zones.RLock()
+	pause := server.slow[question.Qtype]
+	server.zones.RUnlock()
+
+	time.Sleep(pause)
+
+	server.zones.RLock()
 	sent := server.respond(request, reply, name, question.Qtype)
 	server.zones.RUnlock()
 
@@ -301,7 +308,7 @@ func (server *Server) Delay(wait time.Duration) {
 }
 
 // WithoutAdditional makes the server leave the addresses of name servers out
-// of its answers for NS.
+// of its answers for NS and of its referrals.
 func (server *Server) WithoutAdditional() {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
@@ -321,6 +328,23 @@ func (server *Server) Reject(rcode int, kinds ...uint16) {
 
 	for _, kind := range kinds {
 		server.rejected[kind] = rcode
+	}
+}
+
+// RejectSlowly makes the server wait before it answers the types with the
+// response code.
+func (server *Server) RejectSlowly(rcode int, wait time.Duration, kinds ...uint16) {
+	server.Reject(rcode, kinds...)
+
+	server.zones.Lock()
+	defer server.zones.Unlock()
+
+	if server.slow == nil {
+		server.slow = map[uint16]time.Duration{}
+	}
+
+	for _, kind := range kinds {
+		server.slow[kind] = wait
 	}
 }
 
@@ -526,6 +550,8 @@ func (server *Server) cut(origin, name string) string {
 }
 
 func (server *Server) refer(reply *dns.Msg, cut string) {
+	bare := server.isBare()
+
 	for _, rr := range server.data[cut] {
 		ns, ok := rr.(*dns.NS)
 		if !ok {
@@ -535,7 +561,7 @@ func (server *Server) refer(reply *dns.Msg, cut string) {
 		reply.Ns = append(reply.Ns, rr)
 
 		for _, glue := range server.data[dnsname.Canon(ns.Ns)] {
-			if kind := glue.Header().Rrtype; kind == dns.TypeA || kind == dns.TypeAAAA {
+			if kind := glue.Header().Rrtype; !bare && (kind == dns.TypeA || kind == dns.TypeAAAA) {
 				reply.Extra = append(reply.Extra, glue)
 			}
 		}

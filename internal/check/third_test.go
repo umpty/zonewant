@@ -244,3 +244,39 @@ func TestATypeThatWasAnsweredIsNotGivenUpOnWhenItGoesSilent(t *testing.T) {
 		t.Errorf("verdict = %s, gaps = %v, %d questions for LOC: it was given up on", result.Verdict, result.Gaps, asked)
 	}
 }
+
+func TestATypeThatIsRefusedSlowlyIsGivenUpAfterTheBudget(t *testing.T) {
+	t.Parallel()
+
+	text := header + names(60)
+	server := dnstest.Start(t, origin, text, dnstest.Normal)
+	server.RejectSlowly(dns.RcodeRefused, 100*time.Millisecond, dns.TypeHTTPS)
+
+	result, err := check.Run(t.Context(), &check.Config{
+		TypeBudget: time.Second,
+		Client:     &dnsio.Client{Timeout: 500 * time.Millisecond, Tries: 1},
+		Servers:    []netip.AddrPort{server.Addr},
+		Zone:       zone(t, text), Rules: rules.New(origin),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slow := 0
+
+	for _, question := range server.Asked() {
+		if strings.HasSuffix(question, " HTTPS") {
+			slow++
+		}
+	}
+
+	bound := 2 * (10 + 8)
+
+	if slow > bound {
+		t.Errorf("%d questions of the slow type, more than %d", slow, bound)
+	}
+
+	if !strings.Contains(strings.Join(result.Notes, "\n"), "took too long to refuse") {
+		t.Errorf("the give up is not said: %v", result.Notes)
+	}
+}
