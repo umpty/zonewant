@@ -138,7 +138,7 @@ func TestAServerThatRefusesUnusualTypesDoesNotDecide(t *testing.T) {
 	result := explicit(t, wantText, rules.New(origin), server)
 
 	notes := strings.Join(result.Notes, "\n")
-	if result.Verdict != check.Equal || !strings.Contains(notes, "not asked by this server: LOC, NAPTR, DNAME, URI") {
+	if result.Verdict != check.Equal || !strings.Contains(notes, "not answered by this server: LOC, NAPTR, DNAME, URI") {
 		t.Errorf("verdict = %s, gaps = %v, notes = %v", result.Verdict, result.Gaps, result.Notes)
 	}
 }

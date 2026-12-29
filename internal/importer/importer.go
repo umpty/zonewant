@@ -276,6 +276,10 @@ func (result *Result) keep(fleet *check.Fleet, live []*check.Server, answers map
 	lines := linesOf(items)
 
 	glue, same := glueLines(live, answers, question)
+	if question.Name == fleet.Origin {
+		glue, same = nil, true
+	}
+
 	if !same {
 		result.Disagree = append(result.Disagree, "glue of "+label(question, fleet.Origin))
 	}
@@ -395,19 +399,36 @@ func glueLines(live []*check.Server, answers map[*check.Server]map[check.Questio
 		return nil, true
 	}
 
+	wanted := insideGlue(question.Name, first.Glue)
+
 	for _, server := range live[1:] {
 		other := answers[server][question]
-		if other == nil || !sameGlue(first.Glue, other.Glue) {
+		if other == nil || !sameGlue(wanted, insideGlue(question.Name, other.Glue)) {
 			return nil, false
 		}
 	}
 
-	items := make([]check.Item, 0, len(first.Glue))
-	for _, item := range first.Glue {
+	items := make([]check.Item, 0, len(wanted))
+	for _, item := range wanted {
 		items = append(items, item)
 	}
 
 	return linesOf(items), true
+}
+
+// insideGlue keeps the glue for name servers inside the delegated zone: only
+// that has to be in the zone file, and only that can be compared, because a
+// server that also holds the zone of the name server gives it or not.
+func insideGlue(cut string, glue map[string]check.Item) map[string]check.Item {
+	kept := map[string]check.Item{}
+
+	for key, item := range glue {
+		if dns.IsSubDomain(cut, dnsname.Canon(item.RR.Header().Name)) {
+			kept[key] = item
+		}
+	}
+
+	return kept
 }
 
 func sameGlue(a, b map[string]check.Item) bool {

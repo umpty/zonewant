@@ -189,3 +189,16 @@ func TestAGlueAddressThatIsAlsoAnAddressOfTheZoneIsWrittenOnce(t *testing.T) {
 		t.Errorf("the address is written %d times, %d records:\n%s", count, got.Records, got.Text)
 	}
 }
+
+func TestGlueForNameServersOutsideTheDelegationIsNotACauseToDisagree(t *testing.T) {
+	t.Parallel()
+
+	withOutside := dnstest.Start(t, origin, top+"in NS ns.in\nin NS ns1\nns.in A 192.0.2.77\n", dnstest.Normal)
+	without := dnstest.Start(t, origin, strings.Replace(top, "ns1 A 127.0.0.1\n", "", 1)+"in NS ns.in\nin NS ns1\nns.in A 192.0.2.77\n", dnstest.Normal)
+
+	got := build(t, []string{origin, inName}, withOutside, without)
+
+	if len(got.Disagree) != 0 || !strings.Contains(got.Text, "ns.in.example.test.\t300\tIN\tA\t192.0.2.77") || strings.Contains(got.Text, "ns1.example.test.\t300\tIN\tA") {
+		t.Errorf("disagree = %v, zone file:\n%s", got.Disagree, got.Text)
+	}
+}
