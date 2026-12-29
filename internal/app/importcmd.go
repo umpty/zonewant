@@ -118,7 +118,7 @@ func finishImport(streams Streams, fleet *check.Fleet, built *importer.Result) i
 	}{
 		{"not written, the name servers answer differently", built.Disagree},
 		{"not written, no usable reply", built.Gaps},
-		{"no address is known for a name server of a delegation that lies in the zone, so the file cannot be loaded", built.NoGlue},
+		{"no address is known for a name server inside a delegation, so the file cannot be loaded", built.NoGlue},
 		{"same as the wildcard, written anyway", built.Wildcards},
 		{"not asked", gaps},
 	} {
